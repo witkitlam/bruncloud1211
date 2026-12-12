@@ -1,0 +1,384 @@
+name: CD / Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g., v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  check-version:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.get_version.outputs.version }}
+      should_release: ${{ steps.check_release.outputs.should_release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get version from tag or input
+        id: get_version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $VERSION = "${{ github.event.inputs.version }}"
+          } else {
+            $VERSION = "${{ github.ref }}" -replace "refs/tags/", ""
+          }
+          if ($VERSION -notmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw "Release version must use semantic version format with a leading v."
+          }
+          echo "version=$VERSION" >> $env:GITHUB_OUTPUT
+          echo "Version: $VERSION"
+
+      - name: Check if release should be created
+        id: check_release
+        shell: pwsh
+        run: |
+          $VERSION = "${{ steps.get_version.outputs.version }}"
+          $REPO = "${{ github.repository }}"
+          $uri = "https://api.github.com/repos/$REPO/releases/tags/$VERSION"
+          $headers = @{ Authorization = "Bearer $env:GITHUB_TOKEN"; 'User-Agent' = 'actions' }
+          $ProgressPreference = 'SilentlyContinue'
+          try {
+            $res = Invoke-RestMethod -Uri $uri -Headers $headers -Method GET -ErrorAction Stop
+            echo "Release $VERSION already exists (id: $($res.id))"
+            echo "should_release=false" >> $env:GITHUB_OUTPUT
+          } catch {
+            $code = $_.Exception.Response.StatusCode.value__
+            if ($code -eq 404) {
+              echo "Release $VERSION does not exist, will create"
+              echo "should_release=true" >> $env:GITHUB_OUTPUT
+            } else {
+              echo "Unexpected API error status: $code. Assuming should release."
+              echo "should_release=true" >> $env:GITHUB_OUTPUT
+            }
+          }
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-release:
+    needs: check-version
+    if: needs.check-version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            executable: burncloud
+            edl_executable: edl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            executable: burncloud
+            edl_executable: edl
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            executable: burncloud.exe
+            edl_executable: edl.exe
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            executable: burncloud
+            edl_executable: edl
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            executable: burncloud
+            edl_executable: edl
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+      RELEASE_TARGET: ${{ matrix.target }}
+      MAIN_EXECUTABLE: ${{ matrix.executable }}
+      EDL_EXECUTABLE: ${{ matrix.edl_executable }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Prepare Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev pkg-config zip
+
+      - name: Prepare macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl@3 pkg-config
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix openssl@3)/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Set release crate versions
+        shell: bash
+        run: |
+          export RELEASE_VERSION="${RELEASE_VERSION#v}"
+          find Cargo.toml crates -name Cargo.toml -type f -exec perl -pi -e 's/version = "0\.1\.0"/version = "$ENV{RELEASE_VERSION}"/g' {} +
+
+      - name: Remove stale download build artifacts
+        run: cargo clean -p burncloud-download
+
+      - name: Build release binary and EDL
+        run: cargo build --release --bin burncloud
+
+      - name: Verify native build target
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test "$host" = "$RELEASE_TARGET"
+          test -f "$CARGO_TARGET_DIR/release/$MAIN_EXECUTABLE"
+
+      - name: Verify native Windows build target
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rustHost = (rustc -vV | Select-String '^host: ').ToString().Substring(6)
+          if ($rustHost -ne $env:RELEASE_TARGET) {
+            throw "Rust host target '$rustHost' does not match '$env:RELEASE_TARGET'."
+          }
+          if (-not (Test-Path "$env:CARGO_TARGET_DIR\release\$env:MAIN_EXECUTABLE" -PathType Leaf)) {
+            throw "The Windows application executable was not built."
+          }
+
+      - name: Prepare Unix release files
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          edl_sources=()
+          while IFS= read -r -d '' source; do
+            out_dir="$(dirname "$source")"
+            parent_name="$(basename "$(dirname "$out_dir")")"
+            crate_name="$(basename "$(dirname "$(dirname "$out_dir")")")"
+            if [[ "$parent_name" == burncloud-download-* || "$crate_name" == burncloud-download ]]; then
+              edl_sources+=("$source")
+            fi
+          done < <(find "$CARGO_TARGET_DIR/release/build" -type f -path "*/out/$EDL_EXECUTABLE" -print0)
+          if [[ "${#edl_sources[@]}" -ne 1 ]]; then
+            printf 'Expected one matching EDL in Cargo OUT_DIR, found %s\n' "${#edl_sources[@]}" >&2
+            printf '%s\n' "${edl_sources[@]}" >&2
+            exit 1
+          fi
+
+          mkdir -p artifacts/package
+          cp "$CARGO_TARGET_DIR/release/$MAIN_EXECUTABLE" artifacts/package/
+          cp "${edl_sources[0]}" "artifacts/package/$EDL_EXECUTABLE"
+          test -x "artifacts/package/$EDL_EXECUTABLE"
+
+      - name: Prepare macOS app bundle
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="artifacts/BurnCloud.app"
+          mkdir -p "$app/Contents/MacOS"
+          cp "artifacts/package/$MAIN_EXECUTABLE" "$app/Contents/MacOS/"
+          cp "artifacts/package/$EDL_EXECUTABLE" "$app/Contents/MacOS/"
+          version="${RELEASE_VERSION#v}"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>burncloud</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.burncloud.app</string>
+            <key>CFBundleName</key>
+            <string>BurnCloud</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>$version</string>
+            <key>CFBundleVersion</key>
+            <string>$version</string>
+          </dict>
+          </plist>
+          PLIST
+
+      - name: Sign macOS app with ad-hoc signatures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="artifacts/BurnCloud.app"
+          codesign --force --sign - "$app/Contents/MacOS/$MAIN_EXECUTABLE"
+          codesign --force --sign - "$app/Contents/MacOS/$EDL_EXECUTABLE"
+          codesign --force --sign - "$app"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/$MAIN_EXECUTABLE"
+          codesign --verify --strict --verbose=2 "$app/Contents/MacOS/$EDL_EXECUTABLE"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Create macOS app archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent artifacts/BurnCloud.app "artifacts/burncloud-$RELEASE_VERSION-$RELEASE_TARGET.zip"
+
+      - name: Create Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          zip -X -j "artifacts/burncloud-$RELEASE_VERSION-$RELEASE_TARGET.zip" "artifacts/package/$MAIN_EXECUTABLE" "artifacts/package/$EDL_EXECUTABLE"
+
+      - name: Prepare Windows release files
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $edlCandidates = @(
+            Get-ChildItem -Path "$env:CARGO_TARGET_DIR\release\build" -File -Filter $env:EDL_EXECUTABLE -Recurse |
+              Where-Object {
+                $parentName = $_.Directory.Parent.Name
+                $crateName = $_.Directory.Parent.Parent.Name
+                $parentName -like 'burncloud-download-*' -or $crateName -eq 'burncloud-download'
+              } |
+              ForEach-Object FullName
+          )
+          if ($edlCandidates.Count -ne 1) {
+            throw "Expected one matching EDL in Cargo OUT_DIR, found $($edlCandidates.Count)."
+          }
+
+          New-Item -ItemType Directory -Path artifacts/package, artifacts/installer -Force | Out-Null
+          Copy-Item "$env:CARGO_TARGET_DIR/release/$env:MAIN_EXECUTABLE" artifacts/package/
+          Copy-Item $edlCandidates[0] "artifacts/package/$env:EDL_EXECUTABLE"
+          Compress-Archive -Path "artifacts/package/$env:MAIN_EXECUTABLE", "artifacts/package/$env:EDL_EXECUTABLE" -DestinationPath "artifacts/burncloud-$env:RELEASE_VERSION-$env:RELEASE_TARGET.zip" -CompressionLevel NoCompression
+
+          Copy-Item "artifacts/package/$env:MAIN_EXECUTABLE", "artifacts/package/$env:EDL_EXECUTABLE" artifacts/installer/
+          $installer = @"
+          @echo off
+          echo Installing BurnCloud $env:RELEASE_VERSION...
+
+          set INSTALL_DIR=%PROGRAMFILES%\BurnCloud
+          if not exist "%INSTALL_DIR%" mkdir "%INSTALL_DIR%"
+
+          copy "%~dp0burncloud.exe" "%INSTALL_DIR%\"
+          copy "%~dp0edl.exe" "%INSTALL_DIR%\"
+
+          echo.
+          echo BurnCloud has been installed to %INSTALL_DIR%
+          echo You may want to add this directory to your PATH.
+          echo.
+          pause
+          "@
+          Set-Content -Path artifacts/installer/install.bat -Value $installer -Encoding ASCII
+          Compress-Archive -Path artifacts/installer/* -DestinationPath "artifacts/burncloud-$env:RELEASE_VERSION-installer.zip" -CompressionLevel NoCompression
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: artifacts/burncloud-*
+          if-no-files-found: error
+
+  create-release:
+    needs: [check-version, build-release]
+    if: needs.check-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: artifacts/
+
+      - name: Ensure tag exists (for workflow_dispatch)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          RELEASE_EVENT: ${{ github.event_name }}
+        run: |
+          version="$RELEASE_VERSION"
+          if [ "$RELEASE_EVENT" = "workflow_dispatch" ] && ! git tag --list | grep -Fxq "$version"; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$version" -m "Release $version (created by workflow_dispatch)"
+            git push origin "$version"
+            echo "Created and pushed tag $version"
+          else
+            echo "Tag $version already exists or this is a tag-triggered release"
+          fi
+
+      - name: Generate changelog
+        id: changelog
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          version="$RELEASE_VERSION"
+          previous_tag="$(git tag --sort=-version:refname | grep -Fxv "$version" | head -n 1 || true)"
+          if [ -n "$previous_tag" ]; then
+            {
+              echo "## What's Changed"
+              echo
+              git log --pretty=format:"- %s (%h)" "$previous_tag..$version"
+            } > CHANGELOG.md
+            if [ "$(wc -l < CHANGELOG.md)" -le 2 ]; then
+              {
+                echo "## What's Changed"
+                echo
+                git log --pretty=format:"- %s (%h)" --max-count=10
+              } > CHANGELOG.md
+            fi
+          else
+            printf "## What's Changed\n\n- Initial release\n" > CHANGELOG.md
+          fi
+          {
+            echo "changelog<<EOF"
+            cat CHANGELOG.md
+            echo
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Release ${{ needs.check-version.outputs.version }}
+          body: ${{ steps.changelog.outputs.changelog }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: artifacts/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notify:
+    needs: [check-version, create-release]
+    if: always() && needs.check-version.outputs.should_release == 'true'
+    runs-on: windows-latest
+
+    steps:
+      - name: Notify completion
+        shell: pwsh
+        run: |
+          if ("${{ needs.create-release.result }}" -eq "success") {
+            echo "✅ Release ${{ needs.check-version.outputs.version }} created successfully!"
+            echo "🎉 Cross-platform binaries are now available for download."
+          } else {
+            echo "❌ Release creation failed."
+            exit 1
+          }

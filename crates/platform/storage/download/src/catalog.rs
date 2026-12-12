@@ -1,0 +1,237 @@
+//! 查询模型下载记录，并登记经完整校验的已有模型文件；不启动下载执行器。
+
+use crate::{DownloadError, DownloadTaskStatus};
+use burncloud_database::Database;
+use burncloud_database_sys::DownloadDB;
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use tokio::io::AsyncReadExt;
+
+/// 查找下载器预期位置已有的普通文件，不接受指向其他位置的符号链接。
+///
+/// # Examples
+/// ```no_run
+/// # async fn example() -> Result<(), burncloud_download::DownloadError> {
+/// let path = burncloud_download::existing_download_file(
+///     "https://example.invalid/org/model/resolve/main/model.gguf", "models/org/model"
+/// ).await?;
+/// # let _ = path; Ok(()) }
+/// ```
+/// # Notes
+/// 返回路径不代表文件可信，调用方必须使用可信预期摘要完整校验。
+pub async fn existing_download_file(
+    url: &str,
+    dir: &str,
+) -> Result<Option<std::path::PathBuf>, DownloadError> {
+    let filename = crate::utils::extract_filename_from_url(url)
+        .as_deref()
+        .map(crate::utils::sanitize_filename)
+        .transpose()?
+        .ok_or(DownloadError::InvalidFilename)?;
+    let directory = crate::utils::normalize_download_dir(dir).await?;
+    let path = directory.join(filename);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(path)),
+        Ok(_) => Err(DownloadError::InvalidDirectory(
+            "模型目标不是普通文件".into(),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// 完整校验已有文件并登记模型身份；不移动、覆盖或删除原文件。
+///
+/// # Examples
+/// ```no_run
+/// # async fn example(db: std::sync::Arc<burncloud_database::Database>) -> Result<(), burncloud_download::DownloadError> {
+/// let _ = burncloud_download::recover_existing_task(db, "org/model", "hf-mirror", "main", "model.gguf", "https://example.invalid/org/model/resolve/main/model.gguf", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "models/org/model").await?;
+/// # Ok(()) }
+/// ```
+/// # Notes
+/// 预期摘要必须来自可信模型目录；不匹配时返回空结果，原文件保持不变。
+#[expect(clippy::too_many_arguments, reason = "模型身份需要逐项验证和登记")]
+pub async fn recover_existing_task(
+    database: Arc<Database>,
+    model: &str,
+    source: &str,
+    revision: &str,
+    variant: &str,
+    uri: &str,
+    checksum: &str,
+    directory: &str,
+) -> Result<Option<i64>, DownloadError> {
+    if [model, source, revision, variant, uri]
+        .iter()
+        .any(|value| value.trim().is_empty())
+        || !checksum.strip_prefix("sha256:").is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    {
+        return Err(DownloadError::InvalidRecord("模型身份或摘要无效".into()));
+    }
+    let Some(path) = existing_download_file(uri, directory).await? else {
+        return Ok(None);
+    };
+    let mut file = tokio::fs::File::open(&path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).await?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    if format!("sha256:{:x}", hasher.finalize()) != checksum {
+        return Ok(None);
+    }
+    let size = i64::try_from(file.metadata().await?.len())
+        .map_err(|_| DownloadError::InvalidRecord("模型文件过大".into()))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| DownloadError::InvalidDirectory("模型目录无效".into()))?;
+    let filename = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(DownloadError::InvalidFilename)?;
+    let store = DownloadDB::new_shared_db(database).await?;
+    let task_id = store
+        .insert_task(uri, &parent.to_string_lossy(), filename)
+        .await?;
+    store
+        .set_identity(task_id, model, source, revision, variant, uri, checksum)
+        .await?;
+    store
+        .update_task_progress(task_id, "downloading", (size, size, 0))
+        .await?;
+    store
+        .mark_completed(task_id, &path.to_string_lossy(), size, size, true)
+        .await?;
+    store.mark_verified(task_id, checksum).await?;
+    Ok(Some(task_id))
+}
+
+/// 一条完整变体身份的最新任务凭据；只有验证成功才返回路径和摘要。
+#[derive(Debug)]
+pub struct CatalogDownload {
+    /// 真实仓库的文件名（含子目录）。
+    pub variant_id: String,
+    /// 下载请求的原始工件地址。
+    pub artifact_uri: String,
+    /// 下载请求固定的 SHA-256。
+    pub checksum: String,
+    /// 已知的文件长度；离线重建目录时使用。
+    pub total_bytes: u64,
+    /// 文件与校验记录共同决定的本地状态。
+    pub status: DownloadTaskStatus,
+    /// 已校验文件的本机路径。
+    pub local_path: Option<String>,
+    /// 已校验文件的实际摘要。
+    pub actual_sha256: Option<String>,
+}
+
+/// 按完整工件身份查找成功的下载记录；调用方仍须重新校验文件摘要。
+///
+/// # Examples
+/// ```no_run
+/// # async fn example(db: std::sync::Arc<burncloud_database::Database>) -> Result<(), burncloud_download::DownloadError> {
+/// let id = burncloud_download::find_verified_task(db, "org/model", "huggingface", "main", "model.gguf", "https://example.invalid/model.gguf", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await?;
+/// # let _ = id; Ok(()) }
+/// ```
+/// # Notes
+/// 只返回身份、登记摘要与磁盘文件均存在的任务，不依赖当前下载目录。
+#[expect(clippy::too_many_arguments, reason = "工件身份必须逐项精确匹配")]
+pub async fn find_verified_task(
+    database: Arc<Database>,
+    model: &str,
+    source: &str,
+    revision: &str,
+    variant_id: &str,
+    uri: &str,
+    checksum: &str,
+) -> Result<Option<i64>, DownloadError> {
+    let store = DownloadDB::new_shared_db(database).await?;
+    let Some(row) = store
+        .find_model_artifact(model, source, revision, variant_id, uri, checksum)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if row.status != "succeeded" || row.actual_sha256.as_deref() != Some(checksum) {
+        return Ok(None);
+    }
+    let Some(path) = row.final_path.as_deref() else {
+        return Ok(None);
+    };
+    if crate::utils::existing_database_file(path).await?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(row.id))
+}
+
+/// 读取指定仓库修订的本地下载快照，按任务 ID 降序返回。
+///
+/// # Examples
+/// ```no_run
+/// # async fn example(db: std::sync::Arc<burncloud_database::Database>) -> Result<(), burncloud_download::DownloadError> {
+/// let records = burncloud_download::catalog_downloads(db, "org/model", "modelscope", "master").await?;
+/// # Ok(()) }
+/// ```
+/// # Notes
+/// 即使仓库和修订相同，调用方仍须同时匹配变体、URI 和期望摘要。
+pub async fn catalog_downloads(
+    database: Arc<Database>,
+    model: &str,
+    source: &str,
+    revision: &str,
+) -> Result<Vec<CatalogDownload>, DownloadError> {
+    let store = DownloadDB::new_shared_db(database).await?;
+    let records = store.model_downloads(model, source, revision).await?;
+    let mut downloads = Vec::new();
+    for row in records {
+        let (Some(variant_id), Some(artifact_uri), Some(checksum)) =
+            (row.variant_id, row.artifact_uri, row.checksum)
+        else {
+            continue;
+        };
+        let mut status = crate::operations::status_from_record(&row.status)
+            .unwrap_or(DownloadTaskStatus::Failed);
+        let mut local_path = None;
+        let mut actual_sha256 = None;
+        if status == DownloadTaskStatus::Succeeded {
+            let digest_valid = checksum
+                .strip_prefix("sha256:")
+                .is_some_and(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                && row.actual_sha256.as_ref() == Some(&checksum);
+            let is_file = match row.final_path.as_deref() {
+                Some(path) if digest_valid => {
+                    match crate::utils::existing_database_file(path).await {
+                        Ok(path) => path.is_some(),
+                        Err(error) => {
+                            tracing::warn!(%error, "已登记的模型文件不可读");
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if is_file {
+                local_path = row.final_path;
+                actual_sha256 = row.actual_sha256;
+            } else {
+                status = DownloadTaskStatus::Failed;
+            }
+        }
+        downloads.push(CatalogDownload {
+            variant_id,
+            artifact_uri,
+            checksum,
+            total_bytes: row.total_length.unwrap_or_default().max(0) as u64,
+            status,
+            local_path,
+            actual_sha256,
+        });
+    }
+    Ok(downloads)
+}
