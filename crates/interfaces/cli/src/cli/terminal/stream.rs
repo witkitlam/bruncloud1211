@@ -23,7 +23,6 @@ struct Choice {
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
-    reasoning_content: Option<String>,
 }
 #[derive(Deserialize)]
 struct Failure {
@@ -82,6 +81,7 @@ impl Decoder {
             .choices
             .into_iter()
             .next()
-            .and_then(|choice| choice.delta.content.or(choice.delta.reasoning_content)))
+            // reasoning_content 是模型思考字段；终端只显示给用户的最终内容。
+            .and_then(|choice| choice.delta.content))
     }
 }

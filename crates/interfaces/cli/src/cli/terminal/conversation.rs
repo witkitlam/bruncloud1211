@@ -17,6 +17,11 @@ pub(super) struct Turn {
     pub(super) end: TurnEnd,
 }
 
+/// 判断当前模型是否为已验证的 Qwen3 4B 终端模型。
+pub(super) fn should_disable_thinking(model: &str) -> bool {
+    model.eq_ignore_ascii_case("Qwen3-4B-GGUF")
+}
+
 pub(super) async fn generate<F, W>(
     port: u16,
     model: &str,
@@ -38,13 +43,22 @@ where
         .connect_timeout(Duration::from_secs(5))
         .build()
         .context("无法创建本机连接")?;
+    let mut payload = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "stream": true,
+        "max_tokens": 1024
+    });
+    if should_disable_thinking(model) {
+        payload["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
     tokio::pin!(cancel);
     let mut attempts = 0;
     let mut response = loop {
         let request = client
             .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .bearer_auth(credential)
-            .json(&serde_json::json!({"model": model, "messages": messages, "stream": true, "max_tokens": 1024}))
+            .json(&payload)
             .send();
         let response = tokio::select! {
             () = &mut cancel => return Ok(Turn { text: String::new(), end: TurnEnd::Cancelled }),

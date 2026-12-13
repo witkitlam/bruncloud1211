@@ -100,6 +100,77 @@ async fn conversation_streams_a_real_http_response() {
 }
 
 #[tokio::test]
+async fn qwen3_requests_disable_thinking_by_default() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("测试端口：{e}"));
+    let port = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("测试地址：{e}"))
+        .port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener
+            .accept()
+            .await
+            .unwrap_or_else(|e| panic!("连接：{e}"));
+        let request_body = read_http_request_body(&mut socket).await;
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"收到\"}}]}\n\ndata: [DONE]\n\n";
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        socket
+            .write_all(header.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("响应头：{e}"));
+        socket
+            .write_all(body.as_bytes())
+            .await
+            .unwrap_or_else(|e| panic!("响应体：{e}"));
+        request_body
+    });
+    let messages = [Message {
+        role: "user".into(),
+        content: "你好".into(),
+    }];
+    let result = generate(
+        port,
+        "Qwen3-4B-GGUF",
+        "test-only-credential",
+        &messages,
+        std::future::pending::<()>(),
+        |_| Ok(()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("对话失败：{e}"));
+    assert_eq!(result.text, "收到");
+    let request_body = server.await.unwrap_or_else(|e| panic!("测试服务：{e}"));
+    #[derive(serde::Deserialize)]
+    struct Request {
+        chat_template_kwargs: ChatTemplateKwargs,
+    }
+    #[derive(serde::Deserialize)]
+    struct ChatTemplateKwargs {
+        enable_thinking: bool,
+    }
+    let request: Request =
+        serde_json::from_str(&request_body).unwrap_or_else(|e| panic!("请求 JSON：{e}"));
+    assert!(!request.chat_template_kwargs.enable_thinking);
+}
+
+#[test]
+fn qwen3_thinking_switch_is_limited_to_the_verified_qwen3_4b_runtime() {
+    use super::conversation::should_disable_thinking;
+
+    assert!(should_disable_thinking("Qwen3-4B-GGUF"));
+    assert!(should_disable_thinking("qwen3-4b-gguf"));
+    assert!(!should_disable_thinking("Qwen3.5-4B-GGUF"));
+    assert!(!should_disable_thinking("Qwen3-VL-4B-Instruct-GGUF"));
+}
+
+#[tokio::test]
 async fn unavailable_model_explains_that_the_user_can_retry_later() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -352,6 +423,17 @@ fn streamed_chinese_survives_every_network_split() {
 }
 
 #[test]
+fn reasoning_content_is_not_shown_as_a_normal_chat_answer() {
+    let mut decoder = Decoder::default();
+    let chunks = decoder
+        .push(
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"private reasoning\"}}]}\n\n",
+        )
+        .unwrap_or_else(|e| panic!("解析模型流：{e}"));
+    assert!(chunks.is_empty());
+}
+
+#[test]
 fn history_keeps_other_models_and_incomplete_answers_off_context() {
     let directory = tempfile::tempdir().unwrap_or_else(|e| panic!("临时目录：{e}"));
     let profile = Profile::new(Some(directory.path().join("空 格模型")))
@@ -422,4 +504,36 @@ fn oversized_state_is_rejected_without_loading_the_whole_file() {
         .unwrap_or_else(|e| panic!("写入测试文件：{e}"));
     assert!(profile.identity().is_err());
     assert!(path.exists());
+}
+
+async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let count = stream
+            .read(&mut buffer)
+            .await
+            .unwrap_or_else(|e| panic!("读取请求：{e}"));
+        assert!(count > 0, "请求连接提前关闭");
+        request.extend_from_slice(&buffer[..count]);
+        if let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let body_start = header_end + 4;
+            let body_end = body_start + content_length;
+            if request.len() >= body_end {
+                return String::from_utf8_lossy(&request[body_start..body_end]).into_owned();
+            }
+        }
+    }
 }
