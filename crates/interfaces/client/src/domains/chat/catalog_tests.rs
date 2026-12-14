@@ -10,6 +10,7 @@ use tokio::{
 
 struct Server {
     client: CatalogClient,
+    base: String,
     requests: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -19,6 +20,15 @@ impl Drop for Server {
     }
 }
 async fn server(responses: Vec<(u16, String)>, delay: Duration, timeout: Duration) -> Server {
+    server_with_internal_secret(responses, delay, timeout, None).await
+}
+
+async fn server_with_internal_secret(
+    responses: Vec<(u16, String)>,
+    delay: Duration,
+    timeout: Duration,
+    internal_secret: Option<&str>,
+) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("测试监听");
     let base = format!("http://{}", listener.local_addr().expect("地址"));
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -70,7 +80,14 @@ async fn server(responses: Vec<(u16, String)>, delay: Duration, timeout: Duratio
         }
     });
     Server {
-        client: CatalogClient::new(&base, timeout).expect("测试客户端"),
+        client: CatalogClient::with_timeouts_and_internal_secret(
+            &base,
+            timeout,
+            timeout,
+            internal_secret,
+        )
+        .expect("测试客户端"),
+        base,
         requests,
         task,
     }
@@ -85,6 +102,73 @@ async fn json_server(values: Vec<impl serde::Serialize>) -> Server {
         Duration::from_secs(2),
     )
     .await
+}
+
+#[tokio::test]
+async fn local_control_requests_send_the_internal_secret() {
+    let service = server_with_internal_secret(
+        vec![
+            (200, r#"{"accepted":true}"#.into()),
+            (200, r#"{"accepted":true}"#.into()),
+            (200, r#"{"accepted":true}"#.into()),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+        Some("test-local-secret"),
+    )
+    .await;
+
+    #[derive(serde::Deserialize)]
+    struct AcceptedResponse {
+        accepted: bool,
+    }
+
+    let response: AcceptedResponse = service
+        .client
+        .get("/private", &[], Operation::Search)
+        .await
+        .expect("本机控制请求");
+
+    assert!(response.accepted);
+    service
+        .client
+        .download_client
+        .get(&service.base)
+        .send()
+        .await
+        .expect("本机下载控制请求");
+    service
+        .client
+        .inference_client
+        .get(&service.base)
+        .bearer_auth("test-api-token")
+        .send()
+        .await
+        .expect("本机推理请求");
+    let requests = service.requests.lock().expect("请求记录");
+    assert_eq!(requests.len(), 3);
+    for request in &requests[..2] {
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("\r\nx-internal-secret: test-local-secret\r\n"));
+    }
+    assert!(!requests[2]
+        .to_ascii_lowercase()
+        .contains("\r\nx-internal-secret:"));
+}
+
+#[test]
+fn internal_secret_is_limited_to_loopback_http_servers() {
+    for local in [
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+        "http://[::1]:3000",
+    ] {
+        assert!(is_loopback_http(&Url::parse(local).expect("本机地址")));
+    }
+    for remote in ["https://127.0.0.1:3000", "https://api.example.com"] {
+        assert!(!is_loopback_http(&Url::parse(remote).expect("远程地址")));
+    }
 }
 
 #[tokio::test]
@@ -974,6 +1058,7 @@ async fn download_server(status: u16, body: serde_json::Value) -> Server {
     });
     Server {
         client: CatalogClient::new(&base, Duration::from_secs(2)).expect("测试客户端"),
+        base,
         requests,
         task,
     }
@@ -1036,6 +1121,7 @@ async fn download_task_server(responses: Vec<(u16, serde_json::Value)>) -> Serve
     });
     Server {
         client: CatalogClient::new(&base, Duration::from_secs(2)).expect("任务测试客户端"),
+        base,
         requests,
         task,
     }
@@ -1193,6 +1279,23 @@ fn downloaded_restore_status() -> serde_json::Value {
     value
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "恢复流程测试需要构造真实目录状态 JSON"
+)]
+fn not_downloaded_restore_status() -> serde_json::Value {
+    let mut value = downloaded_restore_status();
+    value["artifact_status"] = json!("not_downloaded");
+    value["downloaded"] = json!(false);
+    value["local_path"] = json!(null);
+    value["actual_sha256"] = json!(null);
+    value["variants"][0]["artifact_status"] = json!("not_downloaded");
+    value["variants"][0]["downloaded"] = json!(false);
+    value["variants"][0]["local_path"] = json!(null);
+    value["variants"][0]["actual_sha256"] = json!(null);
+    value
+}
+
 #[tokio::test]
 async fn restored_ready_artifact_reuses_its_task_without_posting_another_deployment() {
     let service = json_server(vec![
@@ -1228,6 +1331,189 @@ async fn restored_ready_artifact_reuses_its_task_without_posting_another_deploym
         "GET /api/node/models/deployments/{RESTORE_TASK_ID} HTTP/1.1"
     )));
     assert!(calls.iter().all(|request| !request.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn cold_start_restores_the_verified_local_model_without_new_deployment() {
+    let service = json_server(vec![
+        downloaded_restore_status(),
+        restore_task(
+            "succeeded",
+            false,
+            Some(RESTORE_DIGEST),
+            Some("lost"),
+            false,
+        ),
+        restore_task(
+            "succeeded",
+            true,
+            Some(RESTORE_DIGEST),
+            Some("routable"),
+            true,
+        ),
+    ])
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("通过本机恢复接口重新启动已校验模型");
+
+    assert_eq!(
+        restored.deployment,
+        DeploymentRestore::Ready {
+            route_model_id: "restored-qwen".into(),
+            actual_sha256: RESTORE_DIGEST.into(),
+            local_path: "/node/models/Qwen3-8B.gguf".into(),
+        }
+    );
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].starts_with(&format!(
+        "POST /api/node/models/deployments/{RESTORE_TASK_ID}/restore HTTP/1.1"
+    )));
+    assert!(calls
+        .iter()
+        .all(|request| !request.starts_with("POST /api/node/models/deployments HTTP/1.1")));
+}
+
+#[tokio::test]
+async fn local_model_restore_uses_the_long_restore_timeout() {
+    let response = serde_json::to_string(&restore_task(
+        "succeeded",
+        true,
+        Some(RESTORE_DIGEST),
+        Some("routable"),
+        true,
+    ))
+    .expect("恢复响应");
+    let service = server(
+        vec![(200, response)],
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    )
+    .await;
+    let client = CatalogClient::with_timeouts_and_internal_secret(
+        &service.base,
+        Duration::from_millis(20),
+        Duration::from_millis(500),
+        None,
+    )
+    .expect("短状态超时和较长恢复超时");
+
+    let restored = client
+        .restore_completed_deployment(RESTORE_TASK_ID)
+        .await
+        .expect("本机恢复请求应等待长耗时启动完成");
+
+    assert!(restored.ready_to_chat);
+    assert!(service
+        .requests
+        .lock()
+        .expect("恢复请求记录")
+        .iter()
+        .any(|request| request.starts_with("POST /api/node/models/deployments/")));
+}
+
+#[tokio::test]
+async fn missing_local_model_returns_to_the_existing_preparation_flow() {
+    let missing = not_downloaded_restore_status();
+    let service = json_server(vec![
+        missing,
+        restore_task(
+            "succeeded",
+            false,
+            Some(RESTORE_DIGEST),
+            Some("lost"),
+            false,
+        ),
+    ])
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("本地文件不存在时应重新进入准备流程");
+
+    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|request| !request.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn missing_deployment_and_local_artifact_request_preparation_without_downloading_yet() {
+    let service = server(
+        vec![
+            (
+                200,
+                serde_json::to_string(&not_downloaded_restore_status()).expect("目录状态"),
+            ),
+            (
+                404,
+                r#"{"success":false,"error":{"code":"deployment_task_not_found","message":"任务不存在"}}"#.into(),
+            ),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("已保存的模型身份允许客户端按正常流程恢复准备");
+
+    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|request| !request.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn restore_endpoint_reports_missing_file_and_allows_one_preparation_retry() {
+    let service = server(
+        vec![
+            (
+                200,
+                serde_json::to_string(&downloaded_restore_status()).expect("目录状态"),
+            ),
+            (
+                200,
+                serde_json::to_string(&restore_task(
+                    "succeeded",
+                    false,
+                    Some(RESTORE_DIGEST),
+                    Some("lost"),
+                    false,
+                ))
+                .expect("部署状态"),
+            ),
+            (
+                409,
+                r#"{"success":false,"error":{"code":"model_file_missing","message":"模型文件找不到"}}"#.into(),
+            ),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("文件确实缺失时应允许重新准备");
+
+    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
+    let calls = service.requests.lock().expect("恢复请求");
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].starts_with(&format!(
+        "POST /api/node/models/deployments/{RESTORE_TASK_ID}/restore HTTP/1.1"
+    )));
 }
 
 #[tokio::test]
@@ -1279,20 +1565,20 @@ async fn confirmed_failed_or_missing_task_is_marked_for_one_recovery_attempt() {
         DeploymentRestore::RetryRequired
     );
 
-    let lost_process = json_server(vec![
+    let live_process_with_lost_route = json_server(vec![
         downloaded_restore_status(),
         restore_task("succeeded", false, Some(RESTORE_DIGEST), Some("lost"), true),
     ])
     .await;
-    assert_eq!(
-        lost_process
+    assert!(matches!(
+        live_process_with_lost_route
             .client
             .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
             .await
-            .expect("明确丢失的进程可恢复")
+            .expect("模型仍在运行时不能重复启动")
             .deployment,
-        DeploymentRestore::RetryRequired
-    );
+        DeploymentRestore::Hold(_)
+    ));
 
     let missing = server(
         vec![
@@ -1309,6 +1595,25 @@ async fn confirmed_failed_or_missing_task_is_marked_for_one_recovery_attempt() {
             .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
             .await
             .expect("缺失任务可安全标记")
+            .deployment,
+        DeploymentRestore::RetryRequired
+    );
+
+    let orphaned_preference = server(
+        vec![
+            (200, serde_json::to_string(&not_downloaded_restore_status()).expect("目录状态")),
+            (404, r#"{"success":false,"error":{"code":"deployment_task_not_found","message":"任务不存在"}}"#.into()),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(
+        orphaned_preference
+            .client
+            .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+            .await
+            .expect("任务记录丢失时按已保存版本恢复，后端决定复用本地文件或下载")
             .deployment,
         DeploymentRestore::RetryRequired
     );
@@ -1389,15 +1694,32 @@ async fn saturation_identity_mismatch_and_status_errors_never_authorize_redeploy
 }
 
 #[tokio::test]
-async fn a_saved_selection_without_a_task_only_refreshes_the_catalog() {
+async fn a_saved_selection_without_a_deployment_task_requests_one_recovery() {
     let service = json_server(vec![downloaded_restore_status()]).await;
     let restored = service
         .client
         .restore_catalog_model(&restore_preference(None))
         .await
-        .expect("无任务 ID 只恢复目录选择");
-    assert_eq!(restored.deployment, DeploymentRestore::NotTracked);
+        .expect("无任务 ID 可恢复所选版本");
+    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
     assert_eq!(service.requests.lock().expect("恢复请求").len(), 1);
+}
+
+#[tokio::test]
+async fn a_saved_selection_without_variant_recovers_to_variant_selection() {
+    let service = json_server(vec![downloaded_restore_status()]).await;
+    let mut preference = restore_preference(None);
+    preference.variant_id = None;
+    preference.checksum = None;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&preference)
+        .await
+        .expect("目录仍包含候选版本");
+
+    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
+    assert_eq!(restored.selection.version.variants.len(), 1);
 }
 
 #[tokio::test]

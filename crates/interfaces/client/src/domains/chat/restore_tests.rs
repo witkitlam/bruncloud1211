@@ -99,6 +99,46 @@ fn matching_ready_task_restores_chat_readiness_without_preparation() {
 }
 
 #[test]
+fn new_conversation_can_reselect_a_restored_model_without_preparing_again() {
+    let mut state = ChatState::default();
+    let id = state
+        .begin_saved_restore(preference(Some("c9471f6d-649f-464d-8a3d-1ab02be7bcf9")))
+        .expect("启动恢复");
+    state.finish_saved_restore(
+        id,
+        Ok(restored(DeploymentRestore::Ready {
+            route_model_id: "restored-qwen".into(),
+            actual_sha256: DIGEST.into(),
+            local_path: "/freshly-verified/model.gguf".into(),
+        })),
+    );
+
+    let selected_id = state.selected_model_id().expect("恢复的模型").to_string();
+    let preparation_id = state.preparation_id;
+    state.new_conversation();
+
+    assert!(state.saved_ready_catalog_model().is_some());
+    assert!(state.select_saved_ready_model());
+    assert_eq!(state.selected_model_id(), Some(selected_id.as_str()));
+    assert_eq!(state.preparation_id, preparation_id);
+    assert!(state.preparation().is_none());
+    assert!(state.is_model_ready(&selected_id));
+
+    state.set_draft("记住 37".into());
+    let Some(ChatAction::Generate(plan)) = state.send_message() else {
+        panic!("新会话应直接复用已就绪模型，不得再次准备")
+    };
+    assert_eq!(
+        plan.request.prepared.local_path,
+        "/freshly-verified/model.gguf"
+    );
+    assert_eq!(
+        plan.request.prepared.route_model_id.as_deref(),
+        Some("restored-qwen")
+    );
+}
+
+#[test]
 fn explicit_failure_starts_only_one_recovery_and_keeps_the_exact_variant() {
     let mut state = ChatState::default();
     let id = state
@@ -133,16 +173,13 @@ fn explicit_failure_starts_only_one_recovery_and_keeps_the_exact_variant() {
 #[test]
 fn exhausted_retry_cancelled_and_unknown_states_preserve_selection_without_starting_work() {
     for outcome in [
-        DeploymentRestore::RetryRequired,
         DeploymentRestore::Cancelled,
         DeploymentRestore::Hold("状态未知".into()),
     ] {
-        let mut saved = preference(Some("c9471f6d-649f-464d-8a3d-1ab02be7bcf9"));
-        if outcome == DeploymentRestore::RetryRequired {
-            saved.restore_attempted = true;
-        }
         let mut state = ChatState::default();
-        let id = state.begin_saved_restore(saved).expect("启动恢复");
+        let id = state
+            .begin_saved_restore(preference(Some("c9471f6d-649f-464d-8a3d-1ab02be7bcf9")))
+            .expect("启动恢复");
         assert_eq!(
             state.finish_saved_restore(id, Ok(restored(outcome.clone()))),
             None
@@ -152,9 +189,33 @@ fn exhausted_retry_cancelled_and_unknown_states_preserve_selection_without_start
         assert!(!state.is_busy());
         assert_eq!(
             state.manual_preparation_allowed(),
-            outcome == DeploymentRestore::RetryRequired || outcome == DeploymentRestore::Cancelled
+            outcome == DeploymentRestore::Cancelled
         );
     }
+
+    let mut state = ChatState::default();
+    let id = state
+        .begin_saved_restore(preference(Some("c9471f6d-649f-464d-8a3d-1ab02be7bcf9")))
+        .expect("新进程允许一次自动恢复");
+    assert!(state
+        .finish_saved_restore(id, Ok(restored(DeploymentRestore::RetryRequired)))
+        .is_some());
+    assert!(state.saved_preference().expect("偏好").restore_attempted);
+    state.finish_model_resolution(
+        state.preparation().expect("恢复卡片").run_id,
+        Err(ChatError {
+            kind: ErrorKind::ExecutionFailed,
+            operation: Operation::Status,
+            reason: "恢复失败".into(),
+        }),
+    );
+    let (retry_id, _) = state.begin_saved_retry().expect("同一进程的手动重试");
+    assert_eq!(
+        state.finish_saved_restore(retry_id, Ok(restored(DeploymentRestore::RetryRequired))),
+        None
+    );
+    assert!(state.manual_preparation_allowed());
+    assert!(!state.is_busy());
 }
 
 #[test]
@@ -186,28 +247,30 @@ fn status_query_error_and_identity_mismatch_never_start_a_deployment() {
 }
 
 #[test]
-fn taskless_saved_selection_is_not_deployed_automatically() {
+fn taskless_saved_selection_without_variant_recovers_to_the_picker_once() {
     let mut saved = preference(None);
-    saved.variant_id = Some(variant().id);
-    saved.checksum = Some(variant().expected_sha256);
+    saved.variant_id = None;
+    saved.checksum = None;
+    // Simulate the marker persisted by an earlier process that tried and failed recovery.
+    saved.restore_attempted = true;
     let mut state = ChatState::default();
     let id = state.begin_saved_restore(saved).expect("启动恢复");
-    assert_eq!(
-        state.finish_saved_restore(id, Ok(restored(DeploymentRestore::NotTracked))),
-        None
-    );
-    assert!(state.selected_model().is_some());
-    assert!(!state.is_busy());
-    assert!(state.status_error().is_some());
-    assert!(state.manual_preparation_allowed());
     let run_id = state
-        .start_saved_preparation_manually()
-        .expect("用户主动开始准备");
+        .finish_saved_restore(id, Ok(restored(DeploymentRestore::RetryRequired)))
+        .expect("所选版本只恢复一次");
+    assert!(state.selected_model().is_some());
+    assert!(state.is_busy());
+    assert!(state.saved_preference().expect("偏好").restore_attempted);
+    assert!(!state.manual_preparation_allowed());
     assert_eq!(
         state.preparation().map(|preparation| preparation.run_id),
         Some(run_id)
     );
-    assert!(!state.saved_preference().expect("偏好").restore_attempted);
+    assert_eq!(
+        state.finish_saved_restore(id, Ok(restored(DeploymentRestore::RetryRequired))),
+        None,
+        "同一选择的迟到结果不能启动第二次恢复"
+    );
 }
 
 #[test]

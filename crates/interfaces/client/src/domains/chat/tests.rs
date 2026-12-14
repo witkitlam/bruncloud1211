@@ -706,19 +706,15 @@ fn download_without_pending_message_does_not_send_an_unsent_draft() {
 }
 
 #[test]
-fn busy_task_blocks_duplicate_start_model_changes_and_conversation_mutations() {
+fn preparation_blocks_duplicate_actions_in_its_own_conversation() {
     let mut state = selected_chat();
-    let conversation_id = state.active_conversation().expect("会话").id.clone();
     let id = send_pending(&mut state);
     assert!(state.start_preparation(id).is_none());
     assert!(state.send_message().is_none());
     assert!(!state.choose_variant(id, "q4"));
     assert!(!state.close_preparation(id));
     assert!(!select(&mut state, READY_MODEL));
-    assert!(!state.select_conversation(&conversation_id));
-    assert!(!state.delete_conversation(&conversation_id));
-    state.new_conversation();
-    assert_eq!(state.conversations().len(), 1);
+    assert!(state.is_preparation_busy());
     state.set_draft("不应覆盖待发消息".into());
     assert!(state.draft().is_empty());
     state.toggle_model_menu();
@@ -728,6 +724,112 @@ fn busy_task_blocks_duplicate_start_model_changes_and_conversation_mutations() {
     reach(&mut state, id, PreparationStage::SelectingVariant);
     assert!(state.is_busy());
     assert!(!select(&mut state, READY_MODEL));
+}
+
+#[test]
+fn preparation_allows_switching_and_protects_its_conversation() {
+    let mut state = selected_chat();
+    let conversation_id = state.active_conversation().expect("会话").id.clone();
+    let run_id = send_pending(&mut state);
+
+    assert!(state.select_conversation(&conversation_id));
+    assert!(!state.delete_conversation(&conversation_id));
+    state.new_conversation();
+    assert_eq!(state.conversations().len(), 2);
+    let other_id = state.active_conversation().expect("新会话").id.clone();
+    assert_ne!(conversation_id, other_id);
+    assert!(!state.is_preparation_busy());
+    assert!(!state.can_send());
+    assert!(!state.can_delete_conversation(&conversation_id));
+    assert!(state.can_delete_conversation(&other_id));
+    state.set_draft("另一个会话的草稿".into());
+    assert_eq!(state.draft(), "另一个会话的草稿");
+
+    assert!(state.select_conversation(&conversation_id));
+    assert!(state.is_preparation_busy());
+    assert_eq!(
+        state
+            .preparation_by_run(run_id)
+            .map(|preparation| preparation.stage),
+        Some(PreparationStage::Detecting)
+    );
+}
+
+#[test]
+fn another_ready_conversation_can_generate_while_a_different_model_is_preparing() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    let ready_conversation = state.active_conversation().expect("已就绪会话").id.clone();
+
+    state.new_conversation();
+    assert!(select(&mut state, MODEL));
+    send_pending(&mut state);
+
+    assert!(state.select_conversation(&ready_conversation));
+    state.set_draft("已就绪会话仍可继续对话".into());
+    let plan = match state.send_message() {
+        Some(ChatAction::Generate(plan)) => plan,
+        _ => panic!("另一个已就绪模型应能继续生成"),
+    };
+
+    assert_eq!(plan.request.prepared.model.id, READY_MODEL);
+}
+
+#[test]
+fn preparation_callbacks_and_pending_prompt_stay_with_the_original_conversation() {
+    let mut state = selected_chat();
+    let original_id = state.active_conversation().expect("原会话").id.clone();
+    let run_id = send_pending(&mut state);
+    reach(&mut state, run_id, PreparationStage::Downloading);
+    let prepared = prepared(&state);
+
+    state.new_conversation();
+    let other_id = state.active_conversation().expect("新会话").id.clone();
+    state.set_draft("另一个会话未发送的草稿".into());
+    for event in [
+        PreparationEvent::Downloaded,
+        PreparationEvent::Verified {
+            expected: prepared.variant.expected_sha256.clone(),
+            actual: prepared.actual_sha256.clone(),
+            path: prepared.local_path.clone(),
+        },
+        PreparationEvent::PackageLoaded,
+        PreparationEvent::Deployed,
+        PreparationEvent::Healthy,
+        PreparationEvent::Reported,
+    ] {
+        state.preparation_event(run_id, event);
+    }
+
+    let plan = state
+        .finish_preparation(run_id, Ok(prepared))
+        .expect("准备完成后继续原会话中排队的提问");
+    assert_eq!(plan.conversation_id, original_id);
+    assert!(state.is_active_conversation(&other_id));
+    assert_eq!(state.draft(), "另一个会话未发送的草稿");
+}
+
+#[test]
+fn a_failed_hidden_preparation_restores_its_prompt_when_the_user_returns() {
+    let mut state = selected_chat();
+    let original_id = state.active_conversation().expect("原会话").id.clone();
+    let run_id = send_pending(&mut state);
+    state.new_conversation();
+
+    let error = ChatError {
+        kind: ErrorKind::ExecutionFailed,
+        operation: Operation::Initialize(PreparationStage::Downloading),
+        reason: "下载中断".into(),
+    };
+    assert!(state.finish_preparation(run_id, Err(error)).is_none());
+    assert!(state.draft().is_empty());
+
+    assert!(state.select_conversation(&original_id));
+    assert_eq!(state.draft(), "请介绍这个模型");
+    assert_eq!(
+        state.preparation().map(|preparation| preparation.stage),
+        Some(PreparationStage::Failed)
+    );
 }
 
 #[test]

@@ -144,6 +144,56 @@ pub(crate) async fn run(data_dir: Option<PathBuf>) -> Result<()> {
     result
 }
 
+/// 在现有本机模型服务上打开图形客户端，并在窗口关闭时回收临时 API 凭据。
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+pub(crate) async fn run_gui(data_dir: Option<PathBuf>) -> Result<()> {
+    let profile = Profile::new(data_dir)?;
+    let lock = service::startup_lock(&profile).await?;
+    configure_local_service(&profile)?;
+    let selection = profile.selection()?;
+    let (_, port) = service::connect_or_start(&profile).await?;
+    drop(lock);
+
+    let credential = create_temporary_credential().await?;
+    std::env::set_var("BURNCLOUD_SERVER_URL", format!("http://127.0.0.1:{port}"));
+    std::env::set_var("BURNCLOUD_API_TOKEN", &credential);
+    if let Some(selection) = selection {
+        let preference = serde_json::json!({
+            "name": selection.name,
+            "preset_id": null,
+            "model": selection.model,
+            "source": selection.source,
+            "revision": selection.revision,
+            "variant_id": selection.variant_id,
+            "checksum": selection.checksum,
+            "deployment_task_id": (!selection.task_id.trim().is_empty())
+                .then_some(selection.task_id),
+            "restore_attempted": false,
+            "user_cancelled": selection.stopped,
+        });
+        std::env::set_var(
+            "BURNCLOUD_TERMINAL_MODEL_PREFERENCE",
+            serde_json::to_string(&preference).context("本机模型偏好序列化失败")?,
+        );
+    } else {
+        std::env::remove_var("BURNCLOUD_TERMINAL_MODEL_PREFERENCE");
+    }
+    println!("本机模型服务已连接，正在打开 BurnCloud 图形客户端。关闭窗口后会回收临时访问凭据。");
+    burncloud_client::launch_gui_with_tray();
+
+    let db = burncloud_database::Database::new().await?;
+    TokenService::delete(&db, &credential)
+        .await
+        .context("回收图形客户端临时凭据失败")?;
+    Ok(())
+}
+
+/// 非桌面构建不能启动本机图形客户端。
+#[cfg(not(all(feature = "desktop", any(windows, target_os = "macos"))))]
+pub(crate) async fn run_gui(_data_dir: Option<PathBuf>) -> Result<()> {
+    bail!("本机图形客户端仅支持 Windows 和 macOS");
+}
+
 pub(crate) async fn stop_service(data_dir: Option<PathBuf>) -> Result<()> {
     let profile = Profile::new(data_dir)?;
     let _lock = service::startup_lock(&profile).await?;

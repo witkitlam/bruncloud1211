@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 
-/// 查找下载器预期位置已有的普通文件，不接受指向其他位置的符号链接。
+/// 查找下载器预期位置已有的普通文件，并兼容旧版仓库名文件；不接受符号链接。
 ///
 /// # Examples
 /// ```no_run
@@ -18,26 +18,46 @@ use tokio::io::AsyncReadExt;
 /// # let _ = path; Ok(()) }
 /// ```
 /// # Notes
-/// 返回路径不代表文件可信，调用方必须使用可信预期摘要完整校验。
+/// 返回路径不代表文件可信，调用方必须使用可信预期摘要完整校验。新下载使用 URL
+/// 中的工件文件名；旧版模型以仓库名保存时，仅在同一身份目录下作为恢复候选。
 pub async fn existing_download_file(
     url: &str,
     dir: &str,
 ) -> Result<Option<std::path::PathBuf>, DownloadError> {
-    let filename = crate::utils::extract_filename_from_url(url)
+    Ok(existing_download_files(url, dir).await?.into_iter().next())
+}
+
+async fn existing_download_files(
+    url: &str,
+    dir: &str,
+) -> Result<Vec<std::path::PathBuf>, DownloadError> {
+    let mut filenames = vec![crate::utils::extract_filename_from_url(url)
         .as_deref()
         .map(crate::utils::sanitize_filename)
         .transpose()?
-        .ok_or(DownloadError::InvalidFilename)?;
-    let directory = crate::utils::normalize_download_dir(dir).await?;
-    let path = directory.join(filename);
-    match tokio::fs::symlink_metadata(&path).await {
-        Ok(metadata) if metadata.file_type().is_file() => Ok(Some(path)),
-        Ok(_) => Err(DownloadError::InvalidDirectory(
-            "模型目标不是普通文件".into(),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+        .ok_or(DownloadError::InvalidFilename)?];
+    if let Some(legacy) = crate::utils::extract_legacy_repository_filename_from_url(url) {
+        let legacy = crate::utils::sanitize_filename(&legacy)?;
+        if !filenames.contains(&legacy) {
+            filenames.push(legacy);
+        }
     }
+    let directory = crate::utils::normalize_download_dir(dir).await?;
+    let mut paths = Vec::with_capacity(filenames.len());
+    for filename in filenames {
+        let path = directory.join(filename);
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.file_type().is_file() => paths.push(path),
+            Ok(_) => {
+                return Err(DownloadError::InvalidDirectory(
+                    "模型目标不是普通文件".into(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(paths)
 }
 
 /// 完整校验已有文件并登记模型身份；不移动、覆盖或删除原文件。
@@ -70,24 +90,29 @@ pub async fn recover_existing_task(
     {
         return Err(DownloadError::InvalidRecord("模型身份或摘要无效".into()));
     }
-    let Some(path) = existing_download_file(uri, directory).await? else {
-        return Ok(None);
-    };
-    let mut file = tokio::fs::File::open(&path).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
+    let candidates = existing_download_files(uri, directory).await?;
+    let mut verified_file = None;
+    for path in candidates {
+        let mut file = tokio::fs::File::open(&path).await?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let count = file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        if format!("sha256:{:x}", hasher.finalize()) == checksum {
+            let size = i64::try_from(file.metadata().await?.len())
+                .map_err(|_| DownloadError::InvalidRecord("模型文件过大".into()))?;
+            verified_file = Some((path, size));
             break;
         }
-        hasher.update(&buffer[..count]);
     }
-    if format!("sha256:{:x}", hasher.finalize()) != checksum {
+    let Some((path, size)) = verified_file else {
         return Ok(None);
-    }
-    let size = i64::try_from(file.metadata().await?.len())
-        .map_err(|_| DownloadError::InvalidRecord("模型文件过大".into()))?;
+    };
     let parent = path
         .parent()
         .ok_or_else(|| DownloadError::InvalidDirectory("模型目录无效".into()))?;

@@ -11,15 +11,29 @@ use url::Url;
 
 use crate::error::{DownloadError, Result};
 
-/// 从下载 URL 中提取仓库名，作为下载文件名。
+/// 从模型文件 URL 中提取实际工件文件名；仓库页面链接保留仓库名行为。
 pub(super) fn extract_filename_from_url(url: &str) -> Option<String> {
     let path = url.split('?').next()?;
-    let before_action = path
-        .split_once("/resolve/")
-        .map(|(before, _)| before)
-        .or_else(|| path.strip_suffix("/repo"))?;
+    if let Some((_, artifact_path)) = path.split_once("/resolve/") {
+        return artifact_path
+            .rsplit('/')
+            .find(|segment| !segment.is_empty())
+            .map(str::to_string);
+    }
+
+    let before_action = path.strip_suffix("/repo")?;
 
     before_action
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .map(str::to_string)
+}
+
+/// 返回旧版 BurnCloud 曾使用的仓库名文件名，供摘要校验后恢复原有本地模型。
+pub(super) fn extract_legacy_repository_filename_from_url(url: &str) -> Option<String> {
+    let path = url.split('?').next()?;
+    let (repository_path, _) = path.split_once("/resolve/")?;
+    repository_path
         .rsplit('/')
         .find(|segment| !segment.is_empty())
         .map(str::to_string)

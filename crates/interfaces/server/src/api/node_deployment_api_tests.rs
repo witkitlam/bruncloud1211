@@ -29,6 +29,13 @@ async fn runtime_context_budget_uses_slots_template_and_tokenizer_with_utf8() {
                 }
             };
             let headers = String::from_utf8(bytes[..header_end].to_vec()).expect("请求头 UTF-8");
+            assert!(
+                headers.lines().any(|line| {
+                    line.trim()
+                        .eq_ignore_ascii_case("authorization: bearer test-only-key")
+                }),
+                "运行时请求必须携带本机 API 授权"
+            );
             let content_length = headers
                 .lines()
                 .find_map(|line| {
@@ -82,7 +89,7 @@ async fn runtime_context_budget_uses_slots_template_and_tokenizer_with_utf8() {
         role: "user".into(),
         content: "你好🙂".into(),
     }];
-    let budget = query_runtime_context_budget(&endpoint, &messages)
+    let budget = query_runtime_context_budget(&endpoint, &messages, Some("test-only-key"))
         .await
         .expect("上下文预算");
     assert_eq!(budget.n_ctx, 6144);

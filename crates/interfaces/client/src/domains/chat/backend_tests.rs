@@ -462,6 +462,7 @@ struct ControlledBackend {
     hold_generation: bool,
     generation_callback: Rc<RefCell<Option<Callback<GenerationEvent>>>>,
     generation_dropped: Rc<Cell<bool>>,
+    initialization_gate: RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
     status_gate: RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
     fail_search: Cell<bool>,
     fail_initialization: Cell<bool>,
@@ -521,9 +522,13 @@ impl ChatBackend for ControlledBackend {
             .push(format!("initialize:{}", request.run_id));
         let fail = self.fail_initialization.get();
         let invalid_pending = self.invalid_pending_initialization;
+        let gate = self.initialization_gate.borrow_mut().take();
         let notice = DropNotice(self.initialization_dropped.clone());
         Box::pin(async move {
             let _notice = notice;
+            if let Some(gate) = gate {
+                gate.await.expect("测试释放模型准备");
+            }
             if invalid_pending {
                 callback(PreparationEvent::Deployed);
                 std::future::pending::<()>().await;

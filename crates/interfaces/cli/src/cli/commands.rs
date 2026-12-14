@@ -27,9 +27,10 @@ pub(crate) async fn handle_command(args: &[String]) -> Result<()> {
         .subcommand_required(false)
         .subcommand(
             Command::new("terminal")
-                .about("在终端准备本机模型并对话")
+                .about("使用本机模型进行终端或图形对话")
                 .arg(Arg::new("data-dir").long("data-dir").value_name("DIR").help("终端配置和会话目录；模型与运行环境使用 BurnCloud 数据目录"))
-                .arg(Arg::new("stop").long("stop").help("停止本机后台并释放模型内存").action(clap::ArgAction::SetTrue)),
+                .arg(Arg::new("stop").long("stop").help("停止本机后台并释放模型内存").action(clap::ArgAction::SetTrue).conflicts_with("gui"))
+                .arg(Arg::new("gui").long("gui").help("在图形客户端中使用本机模型服务").action(clap::ArgAction::SetTrue)),
         )
         .subcommand(Command::new("__terminal_service").hide(true)
             .arg(Arg::new("data-dir").long("data-dir").required(true).value_name("DIR")))
@@ -1144,6 +1145,8 @@ pub(crate) async fn handle_command(args: &[String]) -> Result<()> {
                 .map(std::path::PathBuf::from);
             if matches.get_flag("stop") {
                 super::terminal::stop_service(path).await?;
+            } else if matches.get_flag("gui") {
+                super::terminal::run_gui(path).await?;
             } else {
                 super::terminal::run(path).await?;
             }

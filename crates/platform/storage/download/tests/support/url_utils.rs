@@ -1,28 +1,31 @@
-use super::{extract_filename_from_url, is_non_public_address, sanitize_filename, validate_url};
+use super::{
+    extract_filename_from_url, extract_legacy_repository_filename_from_url, is_non_public_address,
+    sanitize_filename, validate_url,
+};
 use std::net::IpAddr;
 
 #[test]
-fn extracts_repo_name_from_supported_download_links() {
+fn extracts_artifact_filename_from_supported_download_links() {
     let cases = [
         (
             "https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0/resolve/main/model.safetensors",
-            Some("TinyLlama-1.1B-Chat-v1.0"),
+            Some("model.safetensors"),
         ),
         (
             "https://huggingface.co/facebook/bart-large-cnn/resolve/main/rust_model.ot",
-            Some("bart-large-cnn"),
+            Some("rust_model.ot"),
         ),
         (
             "https://huggingface.co/google-bert/bert-base-uncased/resolve/main/vocab.txt",
-            Some("bert-base-uncased"),
+            Some("vocab.txt"),
         ),
         (
             "https://hf-mirror.com/Qwen/Qwen2.5-7B-Instruct/resolve/main/config.json",
-            Some("Qwen2.5-7B-Instruct"),
+            Some("config.json"),
         ),
         (
             "https://modelscope.cn/models/Qwen/Qwen2.5-7B-Instruct/resolve/master/config.json?view=false",
-            Some("Qwen2.5-7B-Instruct"),
+            Some("config.json"),
         ),
         (
             "https://modelscope.cn/api/v1/models/Qwen/Qwen2.5-7B-Instruct/repo?Revision=master&FilePath=config.json",
@@ -37,6 +40,23 @@ fn extracts_repo_name_from_supported_download_links() {
     for (url, expected) in cases {
         assert_eq!(extract_filename_from_url(url).as_deref(), expected, "{url}");
     }
+}
+
+#[test]
+fn legacy_repository_filename_is_available_only_for_resolve_urls() {
+    assert_eq!(
+        extract_legacy_repository_filename_from_url(
+            "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+        )
+        .as_deref(),
+        Some("Qwen3-4B-GGUF")
+    );
+    assert_eq!(
+        extract_legacy_repository_filename_from_url(
+            "https://modelscope.cn/api/v1/models/Qwen/model/repo?Revision=main"
+        ),
+        None
+    );
 }
 
 #[test]

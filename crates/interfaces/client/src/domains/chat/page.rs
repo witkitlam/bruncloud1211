@@ -210,10 +210,7 @@ pub fn ChatHome() -> Element {
         });
     });
     use_effect(move || {
-        let active = state
-            .read()
-            .preparation()
-            .and_then(|p| p.stage.is_running().then_some(p.run_id));
+        let active = state.read().running_preparation_id();
         let stale = preparation_task
             .peek()
             .as_ref()
@@ -265,7 +262,7 @@ pub fn ChatHome() -> Element {
                         event.prevent_default();
                         let can_start = {
                             let snapshot = state.read();
-                            !snapshot.is_preparation_busy() && !snapshot.status_loading()
+                            !snapshot.status_loading()
                         };
                         if can_start {
                             new_conversation_from_ui(state);
@@ -305,7 +302,7 @@ pub fn ChatHome() -> Element {
                         class: "chat-conversation-new",
                         r#type: "button",
                         aria_label: "新建会话",
-                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
+                        disabled: snapshot.status_loading(),
                         onclick: move |_| new_conversation_from_ui(state),
                         Icon { name: IconName::Plus, size: 14 }
                         span { "新会话" }
@@ -322,7 +319,7 @@ pub fn ChatHome() -> Element {
                                     button {
                                         class: "chat-conversation-select",
                                         r#type: "button",
-                                        disabled: snapshot.is_preparation_busy() || snapshot.status_loading(),
+                                        disabled: snapshot.status_loading(),
                                         aria_current: if active { "page" } else { "false" },
                                         onclick: move |_| select_conversation_from_ui(state, conversation_id.clone()),
                                         Icon { name: IconName::Bot, size: 14 }
@@ -331,7 +328,7 @@ pub fn ChatHome() -> Element {
                                     button {
                                         class: "chat-conversation-delete",
                                         r#type: "button",
-                                        disabled: snapshot.is_busy(),
+                                        disabled: !snapshot.can_delete_conversation(&delete_id),
                                         aria_label: "删除会话",
                                         onclick: move |event| {
                                             event.stop_propagation();
@@ -989,6 +986,12 @@ fn focus_element(selector: &'static str) {
 }
 
 async fn load_saved_preference() -> Result<Option<String>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(preference) = std::env::var("BURNCLOUD_TERMINAL_MODEL_PREFERENCE") {
+        if !preference.trim().is_empty() {
+            return Ok(Some(preference));
+        }
+    }
     let script = format!(
         "try {{ return localStorage.getItem({MODEL_PREFERENCE_STORAGE_KEY:?}) || ''; }} catch (_) {{ return ''; }}"
     );
@@ -1131,7 +1134,7 @@ fn spawn_preparation(mut state: Signal<ChatState>, run_id: u64) {
     let owner = consume_context::<ChatScope>().0;
     let detecting = state
         .read()
-        .preparation()
+        .preparation_by_run(run_id)
         .is_some_and(|p| p.run_id == run_id && p.stage == PreparationStage::Detecting);
     let selection_for_resolution = state.read().resolution_selection(run_id);
     let model_for_resolution = state.read().resolution_model(run_id);

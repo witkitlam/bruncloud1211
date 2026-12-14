@@ -263,6 +263,7 @@ pub(super) struct ChatState {
     reasoning_effort: ReasoningEffort,
     draft: String,
     pending_draft: Option<String>,
+    pending_draft_conversation_id: Option<String>,
     draft_revision: u64,
     active_generations: Vec<ActiveGeneration>,
     generation_status: Option<String>,
@@ -298,6 +299,7 @@ impl Default for ChatState {
             reasoning_effort: ReasoningEffort::default(),
             draft: String::new(),
             pending_draft: None,
+            pending_draft_conversation_id: None,
             draft_revision: 0,
             active_generations: Vec::new(),
             generation_status: None,
@@ -555,6 +557,72 @@ impl ChatState {
         self.is_generating() || self.is_preparation_busy()
     }
 
+    fn any_preparation_busy(&self) -> bool {
+        self.conversations
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .filter_map(|message| message.preparation.as_ref())
+            .any(|preparation| {
+                preparation.stage.is_running()
+                    || preparation.stage == PreparationStage::SelectingVariant
+            })
+    }
+
+    fn model_preparation_busy(&self, model_id: &str) -> bool {
+        self.conversations
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .filter_map(|message| message.preparation.as_ref())
+            .any(|preparation| {
+                preparation.model.id() == model_id
+                    && (preparation.stage.is_running()
+                        || preparation.stage == PreparationStage::SelectingVariant)
+            })
+    }
+
+    fn conversation_has_busy_preparation(&self, conversation_id: &str) -> bool {
+        self.conversations
+            .iter()
+            .find(|conversation| conversation.id == conversation_id)
+            .into_iter()
+            .flat_map(|conversation| &conversation.messages)
+            .filter_map(|message| message.preparation.as_ref())
+            .any(|preparation| {
+                preparation.stage.is_running()
+                    || preparation.stage == PreparationStage::SelectingVariant
+            })
+    }
+
+    /// 会话本身没有生成、准备或待恢复消息时才允许删除。
+    ///
+    /// # Examples
+    /// 准备任务所在会话和仍持有待发送消息的会话返回 `false`。
+    ///
+    /// # Notes
+    /// 正在准备其他模型时，未持有任务的会话仍可删除。
+    pub(super) fn can_delete_conversation(&self, conversation_id: &str) -> bool {
+        !self.is_busy()
+            && !self.status_loading
+            && self.pending_draft_conversation_id.as_deref() != Some(conversation_id)
+            && !self.conversation_has_busy_preparation(conversation_id)
+    }
+
+    /// 返回跨会话仍在等待后端结果的准备任务编号。
+    ///
+    /// # Examples
+    /// 切换到另一个会话后，原任务仍返回相同的运行编号。
+    ///
+    /// # Notes
+    /// 等待用户选量化版本不属于运行中的后台任务。
+    pub(super) fn running_preparation_id(&self) -> Option<u64> {
+        self.conversations
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .filter_map(|message| message.preparation.as_ref())
+            .find(|preparation| preparation.stage.is_running())
+            .map(|preparation| preparation.run_id)
+    }
+
     pub(super) fn is_preparation_busy(&self) -> bool {
         self.preparation()
             .is_some_and(|p| p.stage.is_running() || p.stage == PreparationStage::SelectingVariant)
@@ -569,6 +637,44 @@ impl ChatState {
                     .iter()
                     .any(|model| model.id == model_id && model.variants.contains(&ready.variant))
         })
+    }
+    /// 只暴露与当前已保存部署身份完全匹配、且带有真实路由 ID 的本机模型。
+    pub(super) fn saved_ready_catalog_model(&self) -> Option<&PreparedModel> {
+        let saved = self.saved_preference.as_ref()?;
+        if saved.deployment_task_id.is_none() || saved.user_cancelled {
+            return None;
+        }
+        self.ready_models.iter().find(|ready| {
+            ready.is_valid()
+                && ready
+                    .route_model_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && saved.matches_variant(&ready.variant)
+                && ready
+                    .model
+                    .catalog_selection
+                    .as_ref()
+                    .is_some_and(|selection| {
+                        selection.preset == saved.preset_id
+                            && selection.version.model == saved.model
+                            && selection.version.source == saved.source
+                            && selection.version.revision == saved.revision
+                    })
+                && self.models.iter().any(|model| {
+                    model.id() == ready.model.id() && model.variants.contains(&ready.variant)
+                })
+        })
+    }
+    /// 在同一客户端进程中复用已核验模型和现有路由，不创建新的准备任务。
+    pub(super) fn select_saved_ready_model(&mut self) -> bool {
+        let Some(model_id) = self
+            .saved_ready_catalog_model()
+            .map(|ready| ready.model.id().to_string())
+        else {
+            return false;
+        };
+        self.set_model(&model_id)
     }
     pub(super) fn status_loading(&self) -> bool {
         self.status_loading
@@ -609,8 +715,13 @@ impl ChatState {
     /// 先展示本機保存的模型，再以新鮮目錄和任務快照恢復其狀態。
     pub(super) fn begin_saved_restore(&mut self, preference: SavedModelPreference) -> Option<u64> {
         self.preference_loading = false;
-        if !preference.is_valid() || self.is_busy() {
+        if !preference.is_valid() || self.is_busy() || self.any_preparation_busy() {
             return None;
+        }
+        let mut preference = preference;
+        // 每次全新客户端启动都允许一次恢复；同一进程内的重复恢复仍由状态标记拦截。
+        if !preference.user_cancelled {
+            preference.restore_attempted = false;
         }
         let selection = preference.selection(Vec::new());
         let model = chat_model_from_selection(&selection);
@@ -723,11 +834,7 @@ impl ChatState {
                 None
             }
             DeploymentRestore::RetryRequired
-                if !saved.restore_attempted
-                    && !saved.user_cancelled
-                    && saved.deployment_task_id.is_some()
-                    && saved.variant_id.is_some()
-                    && saved.checksum.is_some() =>
+                if !saved.restore_attempted && !saved.user_cancelled =>
             {
                 saved.restore_attempted = true;
                 self.status_error = None;
@@ -779,7 +886,7 @@ impl ChatState {
 
     /// 本机写入“一次性恢复”保护失败时，停止自动任务并开放明确的用户操作。
     pub(super) fn block_saved_auto_restore(&mut self, run_id: u64) {
-        let Some(preparation) = self.preparation_mut() else {
+        let Some(preparation) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Detecting {
@@ -796,7 +903,7 @@ impl ChatState {
 
     /// 新任务 ID 只绑定当前选择和同一部署运行。
     pub(super) fn set_saved_deployment_task(&mut self, run_id: u64, task_id: String) -> bool {
-        let active = self.preparation().is_some_and(|preparation| {
+        let active = self.preparation_by_run(run_id).is_some_and(|preparation| {
             preparation.run_id == run_id && preparation.stage == PreparationStage::Deploying
         });
         if !active || task_id.trim().is_empty() {
@@ -815,7 +922,7 @@ impl ChatState {
         &mut self,
         run_id: u64,
     ) -> Option<SavedModelPreference> {
-        let active = self.preparation().is_some_and(|preparation| {
+        let active = self.preparation_by_run(run_id).is_some_and(|preparation| {
             preparation.run_id == run_id && preparation.stage.is_running()
         });
         if !active {
@@ -936,7 +1043,7 @@ impl ChatState {
                 conversation.model_identity = None;
             }
         }
-        if !self.is_model_ready(model.id()) {
+        if !self.is_model_ready(model.id()) && !self.model_preparation_busy(model.id()) {
             self.preparation_id = self.preparation_id.wrapping_add(1);
             let preparation = Preparation {
                 run_id: self.preparation_id,
@@ -992,7 +1099,7 @@ impl ChatState {
     ) -> Option<u64> {
         let has_verified_variant = !selection.version.verified_variants.is_empty();
         if self.is_active_conversation_generating()
-            || self.is_preparation_busy()
+            || self.any_preparation_busy()
             || self.status_loading
             || selection.name.trim().is_empty()
             || selection.version.validate().is_err()
@@ -1017,15 +1124,19 @@ impl ChatState {
         if !self.set_model(&id) {
             return None;
         }
+        let run_id = self.preparation()?.run_id;
         if status == VersionStatus::Available && !has_verified_variant {
-            self.fail_preparation(ChatError {
-                kind: ErrorKind::NotConnected,
-                operation: Operation::Status,
-                reason: "目录显示版本可用，但本客户端尚未接入该版本的运行后端与有效工件凭据".into(),
-            });
+            self.fail_preparation(
+                run_id,
+                ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Status,
+                    reason: "目录显示版本可用，但本客户端尚未接入该版本的运行后端与有效工件凭据"
+                        .into(),
+                },
+            );
             return None;
         }
-        let run_id = self.preparation()?.run_id;
         self.start_preparation(run_id)
     }
 
@@ -1036,7 +1147,7 @@ impl ChatState {
     }
 
     pub(super) fn new_conversation(&mut self) {
-        if self.is_preparation_busy() || self.status_loading {
+        if self.status_loading {
             return;
         }
         self.create_conversation(self.selected_model_id.clone());
@@ -1053,7 +1164,7 @@ impl ChatState {
     }
 
     pub(super) fn select_conversation(&mut self, id: &str) -> bool {
-        if self.is_preparation_busy() || self.status_loading {
+        if self.status_loading {
             return false;
         }
         let Some(conversation) = self
@@ -1073,11 +1184,14 @@ impl ChatState {
         if changed {
             self.mark_history_changed();
         }
+        if !self.is_preparation_busy() {
+            self.restore_pending_draft();
+        }
         true
     }
 
     pub(super) fn delete_conversation(&mut self, id: &str) -> bool {
-        if self.is_busy() || self.status_loading {
+        if !self.can_delete_conversation(id) {
             return false;
         }
         let Some(index) = self
@@ -1145,7 +1259,8 @@ impl ChatState {
             && !self.status_loading
             && self.status_error.is_none()
             && self.selected_model().is_none_or(|model| {
-                model.catalog_selection.is_none() || self.is_model_ready(model.id())
+                self.is_model_ready(model.id())
+                    || (model.catalog_selection.is_none() && !self.any_preparation_busy())
             })
             && !self.draft.trim().is_empty()
             && self.active_conversation_id.is_some()
@@ -1166,20 +1281,42 @@ impl ChatState {
             }
             return self.begin_generation().map(ChatAction::Generate);
         }
-        let run_id = self.preparation()?.run_id;
+        let run_id = if let Some(preparation) = self.preparation() {
+            preparation.run_id
+        } else {
+            if !self.set_model(model.id()) {
+                return None;
+            }
+            self.preparation()?.run_id
+        };
         let run_id = self.start_preparation(run_id)?;
+        self.pending_draft_conversation_id = self.active_conversation_id.clone();
         self.pending_draft = Some(std::mem::take(&mut self.draft));
         self.draft_revision = self.draft_revision.wrapping_add(1);
         Some(ChatAction::Prepare(run_id))
     }
 
     fn finish_pending_draft(&mut self, draft: String) -> Option<GenerationPlan> {
-        self.draft = draft;
-        if self.answer_model_identity_question() {
+        let previous_conversation = self.active_conversation_id.clone();
+        let previous_model = self.selected_model_id.clone();
+        let previous_draft = std::mem::replace(&mut self.draft, draft);
+        if let Some(conversation_id) = self.pending_draft_conversation_id.take() {
+            self.active_conversation_id = Some(conversation_id.clone());
+            self.selected_model_id = self
+                .conversations
+                .iter()
+                .find(|conversation| conversation.id == conversation_id)
+                .and_then(|conversation| conversation.model_id.clone());
+        }
+        let plan = if self.answer_model_identity_question() {
             None
         } else {
             self.begin_generation()
-        }
+        };
+        self.active_conversation_id = previous_conversation;
+        self.selected_model_id = previous_model;
+        self.draft = previous_draft;
+        plan
     }
 
     fn answer_model_identity_question(&mut self) -> bool {
@@ -1265,9 +1402,35 @@ impl ChatState {
             .find(|p| Some(p.model.id()) == self.selected_model_id())
     }
 
+    /// 按全局运行编号查找准备卡片，不依赖当前打开的会话。
+    ///
+    /// # Examples
+    /// 后台回调可在用户切换会话后继续读取原任务状态。
+    ///
+    /// # Notes
+    /// 仅在准备状态处理内部使用，不改变当前会话或模型选择。
+    pub(super) fn preparation_by_run(&self, run_id: u64) -> Option<&Preparation> {
+        self.conversations
+            .iter()
+            .flat_map(|conversation| &conversation.messages)
+            .filter_map(|message| message.preparation.as_ref())
+            .find(|preparation| preparation.run_id == run_id)
+    }
+
+    fn preparation_mut_by_run(&mut self, run_id: u64) -> Option<&mut Preparation> {
+        self.conversations.iter_mut().find_map(|conversation| {
+            conversation
+                .messages
+                .iter_mut()
+                .rev()
+                .filter_map(|message| message.preparation.as_mut())
+                .find(|preparation| preparation.run_id == run_id)
+        })
+    }
+
     /// 启动或重试必须从硬件检测开始；新的编号使旧任务回调失效。
     pub(super) fn start_preparation(&mut self, run_id: u64) -> Option<u64> {
-        if self.is_preparation_busy() || self.status_loading || self.status_error.is_some() {
+        if self.any_preparation_busy() || self.status_loading || self.status_error.is_some() {
             return None;
         }
         let current = self.preparation()?;
@@ -1348,7 +1511,7 @@ impl ChatState {
 
     /// 返回当前任务应提交给 Manifest 解析接口的模型标识。
     pub(super) fn resolution_model(&self, run_id: u64) -> Option<String> {
-        let preparation = self.preparation()?;
+        let preparation = self.preparation_by_run(run_id)?;
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Detecting {
             return None;
         }
@@ -1364,7 +1527,7 @@ impl ChatState {
 
     /// 返回当前任务确认的外部仓库选择；解析接口必须使用完整仓库身份。
     pub(super) fn resolution_selection(&self, run_id: u64) -> Option<CatalogSelection> {
-        let preparation = self.preparation()?;
+        let preparation = self.preparation_by_run(run_id)?;
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Detecting {
             return None;
         }
@@ -1373,7 +1536,7 @@ impl ChatState {
 
     /// 接收已完成硬件项；重复项无副作用，矛盾回调结束当前任务。
     pub(super) fn hardware_event(&mut self, run_id: u64, event: HardwareEvent) {
-        let Some(p) = self.preparation_mut() else {
+        let Some(p) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if p.run_id != run_id || p.stage != PreparationStage::Detecting {
@@ -1386,7 +1549,7 @@ impl ChatState {
             .iter()
             .any(|old| std::mem::discriminant(old) == std::mem::discriminant(&event))
         {
-            self.invalid_preparation("硬件检测项返回矛盾结果");
+            self.invalid_preparation(run_id, "硬件检测项返回矛盾结果");
             return;
         }
         match &event {
@@ -1399,7 +1562,7 @@ impl ChatState {
     }
     /// 检测返回后才能匹配版本；未知资源不推断为充足。
     pub(super) fn finish_hardware(&mut self, run_id: u64, result: Result<Hardware, ChatError>) {
-        let Some(p) = self.preparation_mut() else {
+        let Some(p) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if p.run_id != run_id || p.stage != PreparationStage::Detecting {
@@ -1408,7 +1571,7 @@ impl ChatState {
         let hardware = match result {
             Ok(value) => value,
             Err(error) => {
-                self.fail_preparation(error);
+                self.fail_preparation(run_id, error);
                 return;
             }
         };
@@ -1419,16 +1582,19 @@ impl ChatState {
             HardwareEvent::Disk(bytes) => hardware.disk_bytes == *bytes,
         });
         if !consistent {
-            self.invalid_preparation("硬件返回值与已完成检测项矛盾");
+            self.invalid_preparation(run_id, "硬件返回值与已完成检测项矛盾");
             return;
         }
         p.hardware = hardware;
         if p.model.catalog_selection.is_some() && p.model.variants.is_empty() {
-            self.fail_preparation(ChatError {
-                kind: ErrorKind::NotConnected,
-                operation: Operation::Hardware,
-                reason: "尚未接入该仓库版本的工件解析与部署".into(),
-            });
+            self.fail_preparation(
+                run_id,
+                ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Hardware,
+                    reason: "尚未接入该仓库版本的工件解析与部署".into(),
+                },
+            );
             return;
         }
         if p.model
@@ -1445,11 +1611,14 @@ impl ChatState {
                 .map(|v| format!("{}：{}", v.quantization, v.shortfall(&p.hardware)))
                 .collect::<Vec<_>>()
                 .join("\n");
-            self.fail_preparation(ChatError {
-                kind: ErrorKind::InsufficientResources,
-                operation: Operation::Hardware,
-                reason: format!("硬件不足\n{reason}"),
-            });
+            self.fail_preparation(
+                run_id,
+                ChatError {
+                    kind: ErrorKind::InsufficientResources,
+                    operation: Operation::Hardware,
+                    reason: format!("硬件不足\n{reason}"),
+                },
+            );
         }
     }
     /// 接收服务端一次性硬件检测和模型解析结果。
@@ -1459,7 +1628,7 @@ impl ChatState {
         result: Result<ModelResolution, ChatError>,
     ) {
         if !self
-            .preparation()
+            .preparation_by_run(run_id)
             .is_some_and(|p| p.run_id == run_id && p.stage == PreparationStage::Detecting)
         {
             return;
@@ -1467,7 +1636,7 @@ impl ChatState {
         let resolution = match result {
             Ok(resolution) => resolution,
             Err(error) => {
-                self.fail_preparation(error);
+                self.fail_preparation(run_id, error);
                 return;
             }
         };
@@ -1475,7 +1644,7 @@ impl ChatState {
         let hardware = resolution.hardware.clone();
         let candidates = resolution.variants;
         let has_candidates = !candidates.is_empty();
-        let preferred_variant = self.preparation().and_then(|preparation| {
+        let preferred_variant = self.preparation_by_run(run_id).and_then(|preparation| {
             let selection = preparation.model.catalog_selection.as_ref()?;
             let saved = self.saved_preference.as_ref()?;
             (saved.restore_attempted
@@ -1488,7 +1657,7 @@ impl ChatState {
                 .zip(saved.checksum.as_ref())
                 .map(|(variant_id, checksum)| (variant_id.clone(), checksum.clone()))
         });
-        let Some(preparation) = self.preparation_mut() else {
+        let Some(preparation) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Detecting {
@@ -1501,7 +1670,7 @@ impl ChatState {
             HardwareEvent::Disk(bytes) => hardware.disk_bytes == *bytes,
         });
         if !consistent {
-            self.invalid_preparation("硬件返回值与已完成检测项矛盾");
+            self.invalid_preparation(run_id, "硬件返回值与已完成检测项矛盾");
             return;
         }
         preparation.hardware = hardware.clone();
@@ -1509,11 +1678,14 @@ impl ChatState {
             preparation.model.variants = candidates;
         }
         if let Some(reason) = reason {
-            self.fail_preparation(ChatError {
-                kind: ErrorKind::InsufficientResources,
-                operation: Operation::Resolve,
-                reason,
-            });
+            self.fail_preparation(
+                run_id,
+                ChatError {
+                    kind: ErrorKind::InsufficientResources,
+                    operation: Operation::Resolve,
+                    reason,
+                },
+            );
             return;
         }
         let use_local_variants = !has_candidates && preparation.model.catalog_selection.is_none();
@@ -1533,11 +1705,14 @@ impl ChatState {
                     "模型解析接口没有返回兼容版本".into(),
                 )
             };
-            self.fail_preparation(ChatError {
-                kind,
-                operation: Operation::Resolve,
-                reason,
-            });
+            self.fail_preparation(
+                run_id,
+                ChatError {
+                    kind,
+                    operation: Operation::Resolve,
+                    reason,
+                },
+            );
             return;
         }
         let preferred_variant = preferred_variant.and_then(|(saved_id, saved_sha256)| {
@@ -1564,7 +1739,7 @@ impl ChatState {
 
     /// 用户明确选中版本后才提供初始化输入快照。
     pub(super) fn initialization_request(&self, run_id: u64) -> Option<InitializationRequest> {
-        let p = self.preparation()?;
+        let p = self.preparation_by_run(run_id)?;
         if p.run_id != run_id || p.stage != PreparationStage::Downloading {
             return None;
         }
@@ -1576,7 +1751,7 @@ impl ChatState {
     }
     /// 严格消费同一任务的类型化事件；下载百分比不意味着后续成功。
     pub(super) fn preparation_event(&mut self, run_id: u64, event: PreparationEvent) {
-        let Some(p) = self.preparation_mut() else {
+        let Some(p) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if p.run_id != run_id || !p.stage.is_running() {
@@ -1638,11 +1813,14 @@ impl ChatState {
                     || path.trim().is_empty()
                     || path.contains('\0')
                 {
-                    self.fail_preparation(ChatError {
-                        kind: ErrorKind::VerificationFailed,
-                        operation: Operation::Initialize(PreparationStage::Verifying),
-                        reason: "校验失败：摘要不一致、缺失或本地路径为空".into(),
-                    });
+                    self.fail_preparation(
+                        run_id,
+                        ChatError {
+                            kind: ErrorKind::VerificationFailed,
+                            operation: Operation::Initialize(PreparationStage::Verifying),
+                            reason: "校验失败：摘要不一致、缺失或本地路径为空".into(),
+                        },
+                    );
                     return;
                 }
                 p.actual_digest = Some(actual.clone());
@@ -1679,7 +1857,7 @@ impl ChatState {
             }
             p.events.push(event);
         } else {
-            self.invalid_preparation("接口事件跳过必要阶段或下载进度异常");
+            self.invalid_preparation(run_id, "接口事件跳过必要阶段或下载进度异常");
         }
     }
     /// 原子失效当前初始化运行并取出可取消的 Node 下载任务 ID。
@@ -1696,7 +1874,7 @@ impl ChatState {
     /// [`Self::finish_preparation_cancellation`] 记录错误。
     pub(super) fn request_preparation_cancel(&mut self, run_id: u64) -> Option<String> {
         let task_id = {
-            let preparation = self.preparation_mut()?;
+            let preparation = self.preparation_mut_by_run(run_id)?;
             if preparation.run_id != run_id || !preparation.stage.is_running() {
                 return None;
             }
@@ -1731,7 +1909,7 @@ impl ChatState {
         run_id: u64,
         error: ChatError,
     ) -> bool {
-        let Some(preparation) = self.preparation_mut() else {
+        let Some(preparation) = self.preparation_mut_by_run(run_id) else {
             return false;
         };
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Cancelled {
@@ -1756,7 +1934,7 @@ impl ChatState {
         run_id: u64,
         prepared: &PreparedModel,
     ) -> bool {
-        let Some(p) = self.preparation_mut() else {
+        let Some(p) = self.preparation_mut_by_run(run_id) else {
             return false;
         };
         if p.run_id != run_id
@@ -1773,7 +1951,7 @@ impl ChatState {
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(&prepared.actual_sha256))
             && p.local_path.as_ref() == Some(&prepared.local_path);
         if !valid {
-            self.invalid_preparation("部署凭据与下载模型、版本、摘要或路径不一致");
+            self.invalid_preparation(run_id, "部署凭据与下载模型、版本、摘要或路径不一致");
             return false;
         }
         p.stage = PreparationStage::Deploying;
@@ -1794,7 +1972,7 @@ impl ChatState {
         prepared: PreparedModel,
         result: Result<(), ChatError>,
     ) -> Option<GenerationPlan> {
-        let p = self.preparation_mut()?;
+        let p = self.preparation_mut_by_run(run_id)?;
         if p.run_id != run_id
             || p.stage != PreparationStage::Deploying
             || p.model.catalog_selection.is_none()
@@ -1809,7 +1987,7 @@ impl ChatState {
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(&prepared.actual_sha256))
             && p.local_path.as_ref() == Some(&prepared.local_path);
         if !valid {
-            self.invalid_preparation("部署结果凭据与当前运行不一致");
+            self.invalid_preparation(run_id, "部署结果凭据与当前运行不一致");
             return None;
         }
         if let Err(mut error) = result {
@@ -1818,7 +1996,7 @@ impl ChatState {
             } else {
                 error.operation = Operation::Initialize(PreparationStage::Deploying);
             }
-            self.fail_preparation(error);
+            self.fail_preparation(run_id, error);
             return None;
         }
         if prepared
@@ -1826,7 +2004,7 @@ impl ChatState {
             .as_deref()
             .is_none_or(|model_id| model_id.trim().is_empty())
         {
-            self.invalid_preparation("部署成功结果缺少有效的路由模型标识");
+            self.invalid_preparation(run_id, "部署成功结果缺少有效的路由模型标识");
             return None;
         }
         p.stage = PreparationStage::HealthChecking;
@@ -1849,7 +2027,7 @@ impl ChatState {
     /// 更新当前目录部署的 Router 准入状态；状态查询失败不改变已就绪结果。
     #[allow(dead_code, reason = "旧部署路由状态兼容测试仍覆盖该状态边界")]
     pub(super) fn set_deployment_route_status(&mut self, run_id: u64, route_status: String) {
-        let Some(preparation) = self.preparation_mut() else {
+        let Some(preparation) = self.preparation_mut_by_run(run_id) else {
             return;
         };
         if preparation.run_id != run_id || preparation.stage != PreparationStage::Ready {
@@ -1876,8 +2054,8 @@ impl ChatState {
         run_id: u64,
         result: Result<PreparedModel, ChatError>,
     ) -> Option<GenerationPlan> {
-        let stage = self.preparation()?.stage;
-        let p = self.preparation_mut()?;
+        let stage = self.preparation_by_run(run_id)?.stage;
+        let p = self.preparation_mut_by_run(run_id)?;
         if p.run_id != run_id
             || (!p.stage.is_running() && p.stage != PreparationStage::ArtifactReady)
         {
@@ -1890,7 +2068,7 @@ impl ChatState {
                 return None;
             }
             Err(error) => {
-                self.fail_preparation(error);
+                self.fail_preparation(run_id, error);
                 return None;
             }
         };
@@ -1917,7 +2095,7 @@ impl ChatState {
                 && p.local_path.as_ref() == Some(&ready.local_path)
         };
         if !valid {
-            self.invalid_preparation("接口提前成功或返回了不匹配的版本、摘要、路径");
+            self.invalid_preparation(run_id, "接口提前成功或返回了不匹配的版本、摘要、路径");
             return None;
         }
         if is_catalog_model {
@@ -1936,16 +2114,19 @@ impl ChatState {
             .retain(|old| !(old.model.id == ready.model.id && old.variant.id == ready.variant.id));
         self.ready_models.push(ready);
     }
-    fn invalid_preparation(&mut self, reason: &str) {
+    fn invalid_preparation(&mut self, run_id: u64, reason: &str) {
         let stage = self
-            .preparation()
+            .preparation_by_run(run_id)
             .map(|p| p.stage)
             .unwrap_or(PreparationStage::Failed);
-        self.fail_preparation(ChatError {
-            kind: ErrorKind::InvalidResult,
-            operation: Operation::Initialize(stage),
-            reason: reason.into(),
-        });
+        self.fail_preparation(
+            run_id,
+            ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Initialize(stage),
+                reason: reason.into(),
+            },
+        );
     }
 
     /// 等待和终态可以关闭；运行中不关闭，避免假装取消了后台动作。
@@ -1980,8 +2161,8 @@ impl ChatState {
             .find(|p| Some(p.model.id()) == selected_id)
     }
 
-    fn fail_preparation(&mut self, error: ChatError) {
-        if let Some(preparation) = self.preparation_mut() {
+    fn fail_preparation(&mut self, run_id: u64, error: ChatError) {
+        if let Some(preparation) = self.preparation_mut_by_run(run_id) {
             preparation.stage = PreparationStage::Failed;
             preparation.local_path = None;
             preparation.error = Some(error);
@@ -1990,7 +2171,15 @@ impl ChatState {
     }
 
     fn restore_pending_draft(&mut self) {
+        if self
+            .pending_draft_conversation_id
+            .as_deref()
+            .is_some_and(|owner| self.active_conversation_id.as_deref() != Some(owner))
+        {
+            return;
+        }
         if let Some(draft) = self.pending_draft.take() {
+            self.pending_draft_conversation_id = None;
             self.draft = draft;
             self.draft_revision = self.draft_revision.wrapping_add(1);
         }

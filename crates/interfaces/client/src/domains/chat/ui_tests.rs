@@ -478,6 +478,62 @@ async fn can_send_from_another_conversation_while_generation_is_pending() {
 }
 
 #[tokio::test]
+async fn model_preparation_keeps_session_navigation_available_and_resumes_its_prompt() {
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let backend = Rc::new(ControlledBackend {
+        initialization_gate: RefCell::new(Some(wait)),
+        ..Default::default()
+    });
+    let mut ui = Ui::new(backend.clone());
+    ui.select();
+    ui.send();
+    ui.wait_for(|probe| {
+        probe.attributes.values().any(|attributes| {
+            attributes
+                .get("class")
+                .is_some_and(|class| class == "chat-variant")
+        })
+    })
+    .await;
+    ui.click("chat-variant");
+    ui.wait_for(|_| {
+        backend
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call.starts_with("initialize:"))
+    })
+    .await;
+
+    let new_conversation = ui.probe.find("aria-label", "新建会话", "click");
+    assert!(
+        !ui.probe.attributes[&new_conversation.0].contains_key("disabled"),
+        "模型准备时仍可新建会话"
+    );
+    ui.click("chat-conversation-new");
+    let conversation_count = ui
+        .probe
+        .attributes
+        .values()
+        .filter(|attributes| {
+            attributes
+                .get("class")
+                .is_some_and(|class| class == "chat-conversation-select")
+        })
+        .count();
+    assert_eq!(conversation_count, 2);
+    assert!(!backend.initialization_dropped.get());
+
+    release.send(()).expect("释放准备任务");
+    ui.wait_for(|_| backend.calls.borrow().iter().any(|call| call == "generate"))
+        .await;
+    assert_eq!(
+        backend.requests.borrow()[0].messages[0].content,
+        "真实用户问题"
+    );
+}
+
+#[tokio::test]
 async fn new_conversation_can_be_opened_while_generation_is_pending() {
     let backend = Rc::new(ControlledBackend {
         hold_generation: true,

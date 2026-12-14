@@ -310,6 +310,82 @@ fn validated_identity_contains_scoped_storage_and_filename() {
 }
 
 #[tokio::test]
+async fn saved_model_file_is_recovered_before_a_new_executor_download() {
+    struct RestoreModelDataDirectory(Option<std::ffi::OsString>);
+    impl Drop for RestoreModelDataDirectory {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+                None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().expect("隔离目录");
+    let _restore = RestoreModelDataDirectory(std::env::var_os("BURNCLOUD_MODEL_DATA_DIR"));
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", directory.path());
+    let database = Arc::new(
+        burncloud_database::create_database_with_url(&burncloud_database::sqlite_url(
+            &directory.path().join("test.db").to_string_lossy(),
+            cfg!(windows),
+            true,
+        ))
+        .await
+        .expect("隔离数据库"),
+    );
+    let contents = b"verified existing model fixture";
+    let checksum = format!("sha256:{:x}", Sha256::digest(contents));
+    let identity = validate_request(request(
+        DownloadSource::HfMirror,
+        "Qwen/Qwen3-4B-GGUF",
+        "main",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        &checksum,
+    ))
+    .expect("模型身份");
+    let existing_file = directory
+        .path()
+        .join("hf-mirror/Qwen_Qwen3-4B-GGUF/main")
+        .join(&checksum[7..])
+        .join("Qwen3-4B-GGUF");
+    tokio::fs::create_dir_all(existing_file.parent().expect("模型父目录"))
+        .await
+        .expect("创建模型目录");
+    tokio::fs::write(&existing_file, contents)
+        .await
+        .expect("写入原文件名模型");
+
+    let recovered = recover_existing_download(database.clone(), &identity)
+        .await
+        .expect("模型恢复")
+        .expect("应登记已有本地模型");
+    assert_eq!(recovered.status, ManagerTaskStatus::Succeeded);
+    assert_eq!(
+        tokio::fs::read(&existing_file).await.expect("原文件仍可读"),
+        contents
+    );
+
+    let store = burncloud_database_sys::DownloadDB::new_shared_db(database)
+        .await
+        .expect("下载记录存储");
+    let record = store
+        .get_by_id(recovered.task_id)
+        .await
+        .expect("读取恢复记录")
+        .expect("恢复记录存在");
+    let canonical_file = tokio::fs::canonicalize(&existing_file)
+        .await
+        .expect("恢复路径已规范化");
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(record.actual_sha256.as_deref(), Some(checksum.as_str()));
+    assert_eq!(
+        record.final_path.as_deref(),
+        Some(canonical_file.to_str().expect("规范模型路径"))
+    );
+}
+
+#[tokio::test]
 async fn repeated_requests_claim_only_one_verifier() {
     let registry = Arc::new(Mutex::new(HashMap::new()));
     let identity = validate_request(request(

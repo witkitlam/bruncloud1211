@@ -8,7 +8,10 @@ use super::{
     },
     preference::SavedModelPreference,
 };
-use reqwest::{Client, Url};
+use reqwest::{
+    header::{HeaderMap, HeaderName, HeaderValue},
+    Client, Url,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
 
@@ -599,7 +602,13 @@ impl CatalogClient {
                 server_base(&host, port)
             }
         };
-        Self::with_timeouts(&base, Duration::from_secs(45), Duration::from_secs(10 * 60))
+        let internal_secret = read("BURNCLOUD_INTERNAL_SECRET")?;
+        Self::with_timeouts_and_internal_secret(
+            &base,
+            Duration::from_secs(45),
+            Duration::from_secs(10 * 60),
+            internal_secret.as_deref(),
+        )
     }
 
     /// 构造目录客户端，拒绝非 HTTP 地址、带认证信息的地址和零超时。
@@ -622,6 +631,15 @@ impl CatalogClient {
         timeout: Duration,
         download_timeout: Duration,
     ) -> Result<Self, ChatError> {
+        Self::with_timeouts_and_internal_secret(base, timeout, download_timeout, None)
+    }
+
+    fn with_timeouts_and_internal_secret(
+        base: &str,
+        timeout: Duration,
+        download_timeout: Duration,
+        internal_secret: Option<&str>,
+    ) -> Result<Self, ChatError> {
         let base = Url::parse(base).map_err(|error| {
             failure(
                 ErrorKind::InvalidParameter,
@@ -642,15 +660,39 @@ impl CatalogClient {
                 "主服务地址或超时配置无效".into(),
             ));
         }
-        let client = Client::builder()
-            .timeout(timeout)
+        let local_service = is_loopback_http(&base);
+        let mut default_headers = HeaderMap::new();
+        if local_service {
+            if let Some(secret) = internal_secret.filter(|secret| !secret.trim().is_empty()) {
+                let value = HeaderValue::from_str(secret).map_err(|_| {
+                    failure(
+                        ErrorKind::InvalidParameter,
+                        Operation::Search,
+                        "本机服务认证配置无效".into(),
+                    )
+                })?;
+                default_headers.insert(HeaderName::from_static("x-internal-secret"), value);
+            }
+        }
+        let mut client_builder = Client::builder().timeout(timeout);
+        if local_service {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
+            .default_headers(default_headers.clone())
             .build()
             .map_err(|error| transport(error, Operation::Search))?;
-        let download_client = Client::builder()
+        let mut download_builder = Client::builder()
             .timeout(download_timeout)
             // 部署请求可能已产生副作用，不能由传输层重发；下载请求共用该策略。
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            .retry(reqwest::retry::never());
+        download_builder = if local_service {
+            // 本机认证头不得跟随重定向发送到其他主机。
+            download_builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+        } else {
+            download_builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt
                     .previous()
                     .first()
@@ -661,15 +703,21 @@ impl CatalogClient {
                     reqwest::redirect::Policy::limited(10).redirect(attempt)
                 }
             }))
+        };
+        let download_client = download_builder
+            .default_headers(default_headers)
             .build()
             .map_err(|error| {
                 transport(error, Operation::Initialize(PreparationStage::Downloading))
             })?;
         // 推理流只依赖连接和逐段空闲超时；不能继承目录请求的总时限。
         #[cfg(not(target_arch = "wasm32"))]
-        let inference_builder = Client::builder().connect_timeout(Duration::from_secs(10));
+        let mut inference_builder = Client::builder().connect_timeout(Duration::from_secs(10));
         #[cfg(target_arch = "wasm32")]
-        let inference_builder = Client::builder();
+        let mut inference_builder = Client::builder();
+        if local_service {
+            inference_builder = inference_builder.no_proxy();
+        }
         let inference_client = inference_builder
             .build()
             .map_err(|error| transport(error, Operation::Generate))?;
@@ -1090,28 +1138,35 @@ impl CatalogClient {
             preset: preference.preset_id.clone(),
             version: inspection.version,
         };
-        let Some(variant) = exact_variant else {
-            return Ok(CatalogRestore {
-                selection,
-                deployment: if has_saved_variant {
-                    DeploymentRestore::Hold(
-                        "模型目录中的 Variant 或 SHA-256 已变化，请重新选择模型。".into(),
-                    )
-                } else {
-                    DeploymentRestore::NotTracked
-                },
-            });
-        };
         if preference.user_cancelled {
             return Ok(CatalogRestore {
                 selection,
                 deployment: DeploymentRestore::Cancelled,
             });
         }
+        let Some(variant) = exact_variant else {
+            let has_candidates = !selection.version.variants.is_empty();
+            return Ok(CatalogRestore {
+                selection,
+                deployment: if has_saved_variant {
+                    DeploymentRestore::Hold(
+                        "模型目录中的 Variant 或 SHA-256 已变化，请重新选择模型。".into(),
+                    )
+                } else if has_candidates {
+                    DeploymentRestore::RetryRequired
+                } else {
+                    DeploymentRestore::NotTracked
+                },
+            });
+        };
         let Some(task_id) = preference.deployment_task_id.as_deref() else {
             return Ok(CatalogRestore {
                 selection,
-                deployment: DeploymentRestore::NotTracked,
+                deployment: if has_saved_variant {
+                    DeploymentRestore::RetryRequired
+                } else {
+                    DeploymentRestore::NotTracked
+                },
             });
         };
         let mut data = match self.get_deployment_task(task_id).await {
@@ -1119,7 +1174,11 @@ impl CatalogClient {
             Err(error) if error.kind == ErrorKind::NotFound => {
                 return Ok(CatalogRestore {
                     selection,
-                    deployment: DeploymentRestore::RetryRequired,
+                    deployment: if has_saved_variant {
+                        DeploymentRestore::RetryRequired
+                    } else {
+                        DeploymentRestore::NotTracked
+                    },
                 });
             }
             Err(error) => return Err(error),
@@ -1147,7 +1206,11 @@ impl CatalogClient {
                 Err(error) if error.kind == ErrorKind::NotFound => {
                     return Ok(CatalogRestore {
                         selection,
-                        deployment: DeploymentRestore::RetryRequired,
+                        deployment: if has_saved_variant {
+                            DeploymentRestore::RetryRequired
+                        } else {
+                            DeploymentRestore::NotTracked
+                        },
                     });
                 }
                 Err(error) => return Err(error),
@@ -1202,24 +1265,10 @@ impl CatalogClient {
                     ),
                 }
             }
-            "succeeded" => match data.deployment.as_ref() {
-                Some(deployment) if deployment.route_status.as_deref() == Some("saturated") => {
-                    DeploymentRestore::Hold(
-                        "模型进程仍在运行，但路由容量已满；未自动重新部署，请稍后重试。".into(),
-                    )
-                }
-                Some(deployment)
-                    if matches!(
-                        deployment.route_status.as_deref(),
-                        None | Some("lost" | "detached" | "failed")
-                    ) =>
-                {
-                    DeploymentRestore::RetryRequired
-                }
-                _ => DeploymentRestore::Hold(
-                    "部署状态尚不能确认模型进程和路由可用，未自动重新部署。".into(),
-                ),
-            },
+            "succeeded" => {
+                self.restore_local_deployment(task_id, &selection, &variant, &request, &data)
+                    .await?
+            }
             _ => DeploymentRestore::Hold("部署任务返回了未知状态，请重试状态查询。".into()),
         };
         Ok(CatalogRestore {
@@ -1228,7 +1277,109 @@ impl CatalogClient {
         })
     }
 
+    async fn restore_local_deployment(
+        &self,
+        task_id: &str,
+        selection: &CatalogSelection,
+        variant: &ModelVariant,
+        request: &InitializationRequest,
+        previous: &AutoDeployData,
+    ) -> Result<DeploymentRestore, ChatError> {
+        let Some(previous_deployment) = previous.deployment.as_ref() else {
+            return Ok(DeploymentRestore::Hold(
+                "部署记录不完整，未自动重新准备模型。".into(),
+            ));
+        };
+        if previous_deployment.route_status.as_deref() == Some("saturated") {
+            return Ok(DeploymentRestore::Hold(
+                "模型进程仍在运行，但路由容量已满；未自动重新部署，请稍后重试。".into(),
+            ));
+        }
+        if previous_deployment.process_ready {
+            return Ok(DeploymentRestore::Hold(
+                "模型进程仍在运行但路由不可用；未重复启动模型，请稍后重试。".into(),
+            ));
+        }
+        let Some(actual) = previous
+            .model_download
+            .as_ref()
+            .and_then(|progress| progress.actual_sha256.as_deref())
+        else {
+            return Ok(DeploymentRestore::RetryRequired);
+        };
+        let Some(local_path) = selection.version.verified_path(variant).map(str::to_string) else {
+            return Ok(DeploymentRestore::RetryRequired);
+        };
+        if !checksum_matches(actual, &variant.expected_sha256) {
+            return Ok(DeploymentRestore::RetryRequired);
+        }
+        if previous_deployment.model_id.trim().is_empty()
+            || previous_deployment.model_id.len() > 512
+            || previous_deployment.model_id.chars().any(char::is_control)
+        {
+            return Ok(DeploymentRestore::Hold(
+                "已下载模型身份或校验记录不匹配，未自动重新准备模型。".into(),
+            ));
+        }
+
+        let restored = match self.restore_completed_deployment(task_id).await {
+            Ok(restored) => restored,
+            Err(error) if error.kind == ErrorKind::NotFound => {
+                return Ok(DeploymentRestore::RetryRequired)
+            }
+            Err(error) => return Err(error),
+        };
+        validate_deployment_identity(&restored, request)?;
+        let Some(route) = restored.deployment.as_ref().filter(|deployment| {
+            restored.status == "succeeded"
+                && restored.ready_to_chat
+                && deployment.process_ready
+                && deployment.route_status.as_deref() == Some("routable")
+                && !deployment.model_id.trim().is_empty()
+                && deployment.model_id.len() <= 512
+                && !deployment.model_id.chars().any(char::is_control)
+        }) else {
+            return Ok(DeploymentRestore::Hold(
+                "已下载模型恢复后仍未进入可聊天状态；未重新准备模型。".into(),
+            ));
+        };
+        let actual = restored
+            .model_download
+            .as_ref()
+            .and_then(|progress| progress.actual_sha256.as_deref())
+            .filter(|actual| checksum_matches(actual, &variant.expected_sha256));
+        let Some(actual) = actual else {
+            return Ok(DeploymentRestore::Hold(
+                "恢复后的模型校验记录与已保存版本不匹配；未重新准备模型。".into(),
+            ));
+        };
+        let actual_sha256 = format!(
+            "sha256:{}",
+            actual.strip_prefix("sha256:").unwrap_or(actual)
+        );
+        Ok(DeploymentRestore::Ready {
+            route_model_id: route.model_id.clone(),
+            actual_sha256,
+            local_path,
+        })
+    }
+
+    async fn restore_completed_deployment(
+        &self,
+        task_id: &str,
+    ) -> Result<AutoDeployData, ChatError> {
+        self.deployment_task(task_id, true).await
+    }
+
     async fn get_deployment_task(&self, task_id: &str) -> Result<AutoDeployData, ChatError> {
+        self.deployment_task(task_id, false).await
+    }
+
+    async fn deployment_task(
+        &self,
+        task_id: &str,
+        restore: bool,
+    ) -> Result<AutoDeployData, ChatError> {
         let operation = Operation::Status;
         if !valid_deployment_task_id(task_id) {
             return Err(failure(
@@ -1251,9 +1402,29 @@ impl CatalogClient {
             })?
             .pop_if_empty()
             .push(task_id);
-        let response = self
-            .client
-            .get(url)
+        if restore {
+            url.path_segments_mut()
+                .map_err(|_| {
+                    failure(
+                        ErrorKind::InvalidParameter,
+                        operation,
+                        "部署任务 URL 无效".into(),
+                    )
+                })?
+                .push("restore");
+        }
+        let request = if restore {
+            // 冷启动恢复可能需要重算本地大文件摘要并启动运行时；使用较长时限且禁重试的请求客户端。
+            let client = if is_loopback_http(&self.base) {
+                &self.download_client
+            } else {
+                &self.client
+            };
+            client.post(url)
+        } else {
+            self.client.get(url)
+        };
+        let response = request
             .header("Accept", "application/json")
             .send()
             .await
@@ -1267,40 +1438,85 @@ impl CatalogClient {
             failure(
                 ErrorKind::InvalidResult,
                 operation,
-                format!("部署任务状态响应格式无效：{error}"),
+                format!(
+                    "{}响应格式无效：{error}",
+                    if restore {
+                        "本机模型恢复"
+                    } else {
+                        "部署任务状态"
+                    }
+                ),
             )
         })?;
+        Self::parse_deployment_task_response(status, envelope, task_id, restore)
+    }
+
+    fn parse_deployment_task_response(
+        status: reqwest::StatusCode,
+        envelope: AutoDeployEnvelope,
+        task_id: &str,
+        restore: bool,
+    ) -> Result<AutoDeployData, ChatError> {
+        let operation = Operation::Status;
         if !status.is_success() || !envelope.success {
-            let missing = status == reqwest::StatusCode::NOT_FOUND
-                && envelope
-                    .error
-                    .as_ref()
-                    .is_some_and(|error| error.code == "deployment_task_not_found");
-            if missing {
+            let error = envelope.error;
+            let error_code = error.as_ref().map(|error| error.code.as_str());
+            let missing_task = status == reqwest::StatusCode::NOT_FOUND
+                && error_code == Some("deployment_task_not_found");
+            let missing_model = restore
+                && status == reqwest::StatusCode::CONFLICT
+                && matches!(
+                    error_code,
+                    Some("model_not_restorable" | "model_file_missing" | "model_checksum_mismatch")
+                );
+            if missing_task {
                 return Err(failure(
                     ErrorKind::NotFound,
                     operation,
                     "已保存的部署任务不存在".into(),
                 ));
             }
-            let reason = envelope
-                .error
-                .map(|error| error.message)
-                .unwrap_or_else(|| format!("部署任务状态接口返回 HTTP {status}"));
+            if missing_model {
+                return Err(failure(
+                    ErrorKind::NotFound,
+                    operation,
+                    "已校验模型文件缺失或已失效，需要重新准备".into(),
+                ));
+            }
+            let reason = error.map(|error| error.message).unwrap_or_else(|| {
+                format!(
+                    "{}接口返回 HTTP {status}",
+                    if restore {
+                        "本机模型恢复"
+                    } else {
+                        "部署任务状态"
+                    }
+                )
+            });
             return Err(failure(ErrorKind::ExecutionFailed, operation, reason));
         }
         let data = envelope.data.ok_or_else(|| {
             failure(
                 ErrorKind::InvalidResult,
                 operation,
-                "部署任务状态响应缺少任务数据".into(),
+                format!(
+                    "{}响应缺少任务数据",
+                    if restore {
+                        "本机模型恢复"
+                    } else {
+                        "部署任务状态"
+                    }
+                ),
             )
         })?;
         if data.task_id != task_id {
             return Err(failure(
                 ErrorKind::InvalidResult,
                 operation,
-                "部署任务 ID 与查询请求不一致".into(),
+                format!(
+                    "{}结果中的任务 ID 与请求不一致",
+                    if restore { "恢复" } else { "查询" }
+                ),
             ));
         }
         Ok(data)
@@ -1822,6 +2038,19 @@ impl CatalogClient {
             .await
             .map_err(|error| transport(error, operation))
     }
+}
+
+fn is_loopback_http(base: &Url) -> bool {
+    base.scheme() == "http"
+        && base.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .strip_prefix('[')
+                    .and_then(|host| host.strip_suffix(']'))
+                    .unwrap_or(host)
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+        })
 }
 
 #[derive(Debug, Serialize)]

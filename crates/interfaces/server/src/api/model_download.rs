@@ -8,8 +8,8 @@ use axum::{
     Router,
 };
 use burncloud_download::{
-    DownloadError, DownloadManager, DownloadTaskSnapshot as ManagerTaskSnapshot,
-    DownloadTaskStatus as ManagerTaskStatus,
+    DownloadError, DownloadManager, DownloadTaskHandle,
+    DownloadTaskSnapshot as ManagerTaskSnapshot, DownloadTaskStatus as ManagerTaskStatus,
 };
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -206,11 +206,15 @@ async fn create_download_task(
         }
     };
 
-    let handle = match manager
-        .start_download(&request.artifact_uri, &request.storage_directory, true)
-        .await
-    {
-        Ok(handle) => handle,
+    let handle = match recover_existing_download(state.db.clone(), &request).await {
+        Ok(Some(handle)) => handle,
+        Ok(None) => match manager
+            .start_download(&request.artifact_uri, &request.storage_directory, true)
+            .await
+        {
+            Ok(handle) => handle,
+            Err(error) => return download_error_response(error),
+        },
         Err(error) => return download_error_response(error),
     };
 
@@ -253,6 +257,43 @@ async fn create_download_task(
         ),
         Err(error) => task_storage_error_response(error),
     }
+}
+
+/// 先复用已经存在且摘要匹配的模型文件；没有匹配文件时才创建下载任务。
+async fn recover_existing_download(
+    database: Arc<burncloud_database::Database>,
+    request: &ValidatedDownload,
+) -> Result<Option<DownloadTaskHandle>, DownloadError> {
+    let existing = burncloud_download::find_verified_task(
+        database.clone(),
+        &request.model,
+        request.source.as_str(),
+        &request.revision,
+        &request.variant_id,
+        &request.artifact_uri,
+        &request.checksum,
+    )
+    .await?;
+    let task_id = match existing {
+        Some(task_id) => Some(task_id),
+        None => {
+            burncloud_download::recover_existing_task(
+                database,
+                &request.model,
+                request.source.as_str(),
+                &request.revision,
+                &request.variant_id,
+                &request.artifact_uri,
+                &request.checksum,
+                &request.storage_directory,
+            )
+            .await?
+        }
+    };
+    Ok(task_id.map(|task_id| DownloadTaskHandle {
+        task_id,
+        status: ManagerTaskStatus::Succeeded,
+    }))
 }
 
 async fn get_download_task(

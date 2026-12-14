@@ -160,7 +160,12 @@ async fn get_context_budget(
             "runtime endpoint is unavailable",
         );
     };
-    match query_runtime_context_budget(endpoint, &request.messages).await {
+    let runtime_api_key = std::env::var("BURNCLOUD_TERMINAL_API_KEY")
+        .ok()
+        .filter(|api_key| !api_key.is_empty());
+    match query_runtime_context_budget(endpoint, &request.messages, runtime_api_key.as_deref())
+        .await
+    {
         Ok(budget) => Json(budget).into_response(),
         Err(error) => {
             tracing::warn!(model_id = %model_id, %error, "模型上下文预算查询失败");
@@ -175,6 +180,7 @@ async fn get_context_budget(
 async fn query_runtime_context_budget(
     endpoint: &str,
     messages: &[ContextMessage],
+    runtime_api_key: Option<&str>,
 ) -> Result<ContextBudgetResponse, String> {
     let endpoint = Url::parse(endpoint).map_err(|_| "运行时地址无效".to_string())?;
     if endpoint.scheme() != "http"
@@ -195,8 +201,7 @@ async fn query_runtime_context_budget(
         .no_proxy()
         .build()
         .map_err(|_| "运行时 HTTP 客户端创建失败".to_string())?;
-    let slots = client
-        .get(format!("{root}/slots"))
+    let slots = runtime_request(client.get(format!("{root}/slots")), runtime_api_key)
         .send()
         .await
         .map_err(|_| "读取运行时槽位失败".to_string())?
@@ -214,20 +219,21 @@ async fn query_runtime_context_budget(
         .min()
         .ok_or_else(|| "运行时没有可用槽位".to_string())?;
 
-    let template = client
-        .post(format!("{root}/apply-template"))
-        .json(&ApplyTemplateRequest { messages })
-        .send()
-        .await
-        .map_err(|_| "运行时模板应用失败".to_string())?
-        .error_for_status()
-        .map_err(|_| "运行时模板应用失败".to_string())?
-        .json::<ApplyTemplateResponse>()
-        .await
-        .map_err(|_| "运行时模板响应无效".to_string())?;
+    let template = runtime_request(
+        client.post(format!("{root}/apply-template")),
+        runtime_api_key,
+    )
+    .json(&ApplyTemplateRequest { messages })
+    .send()
+    .await
+    .map_err(|_| "运行时模板应用失败".to_string())?
+    .error_for_status()
+    .map_err(|_| "运行时模板应用失败".to_string())?
+    .json::<ApplyTemplateResponse>()
+    .await
+    .map_err(|_| "运行时模板响应无效".to_string())?;
 
-    let tokenized = client
-        .post(format!("{root}/tokenize"))
+    let tokenized = runtime_request(client.post(format!("{root}/tokenize")), runtime_api_key)
         .json(&TokenizeRequest {
             content: &template.prompt,
             add_special: false,
@@ -250,6 +256,16 @@ async fn query_runtime_context_budget(
         n_ctx,
         input_tokens,
     })
+}
+
+fn runtime_request(
+    request: reqwest::RequestBuilder,
+    runtime_api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match runtime_api_key {
+        Some(api_key) => request.bearer_auth(api_key),
+        None => request,
+    }
 }
 
 // 处理"启动部署"请求的异步函数

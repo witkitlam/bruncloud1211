@@ -35,6 +35,7 @@ fn terminal_help_explains_the_interactive_entry_without_creating_runtime_data() 
         .unwrap_or_else(|error| panic!("终端帮助未启动: {error}"));
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("终端"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--gui"));
     assert!(!directory.path().join(".env").exists());
     assert!(!directory.path().join("logs").exists());
 }

@@ -248,6 +248,7 @@ pub(super) fn CatalogPicker(
         load_list(picker, initial_client.clone());
     });
     let snapshot = picker.read().clone();
+    let saved_ready_model = state.read().saved_ready_catalog_model().cloned();
     let refresh_client = client.clone();
     let search_client = client.clone();
     let retry_client = client.clone();
@@ -277,6 +278,21 @@ pub(super) fn CatalogPicker(
                 onclick: move |_| {
                     load_list(picker, refresh_client.clone());
                 }, "刷新" }
+        }
+        if let Some(ready) = saved_ready_model {
+            div { class: "chat-model-row",
+                div { class: "chat-model-option-copy",
+                    strong { class: "chat-model-option-name", "本机已就绪 · {ready.model.name}" }
+                    span { class: "chat-row-status available", role: "status", "已校验，可直接用于新会话" }
+                }
+                button {
+                    class: "chat-row-text-button",
+                    r#type: "button",
+                    aria_label: "使用本机已就绪模型",
+                    onclick: move |_| select_saved_ready_model(state, on_confirm),
+                    "使用本机模型"
+                }
+            }
         }
         input { class: "chat-model-search-input", r#type: "search", placeholder: "请输入模型名称", aria_label: "请输入模型名称",
             role: "combobox", aria_autocomplete: "list", aria_controls: "chat-model-results", aria_expanded: "true", value: snapshot.query,
@@ -438,6 +454,12 @@ fn confirm_selection(
     // 选择模块将服务端清单快照交给初始化流程，硬件检测后再筛选兼容版本。
     let run_id = state.with_mut(|value| value.accept_catalog(selection, status, variants));
     on_confirm.call(run_id);
+}
+
+fn select_saved_ready_model(mut state: Signal<ChatState>, on_confirm: EventHandler<Option<u64>>) {
+    if state.with_mut(ChatState::select_saved_ready_model) {
+        on_confirm.call(None);
+    }
 }
 
 fn load_list(mut picker: Signal<PickerState>, client: Result<CatalogClient, ChatError>) {
