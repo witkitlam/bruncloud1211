@@ -30,7 +30,7 @@ use crate::{
 };
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
-const LOCAL_OWNER_ID: Uuid = Uuid::from_u128(1);
+pub(crate) const LOCAL_OWNER_ID: Uuid = Uuid::from_u128(1);
 
 /// 恢复服务上次会话遗留的部署任务。
 pub(crate) async fn recover_incomplete_deployments(
@@ -568,6 +568,12 @@ fn default_backend() -> String {
 }
 
 fn runtime_failure_details(error: &str) -> Option<(&'static str, &'static str)> {
+    if error.contains("当前可用内存不足以安全启动一个模型槽位") {
+        return Some((
+            "insufficient_available_memory",
+            "当前可用内存不足以安全启动该模型，请关闭其他占内存程序后重试",
+        ));
+    }
     let details = error.strip_prefix("runtime preparation failed: ")?;
     let (code, _) = details.split_once(": ")?;
     match code {

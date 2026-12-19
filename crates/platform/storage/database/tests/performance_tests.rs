@@ -4,8 +4,10 @@
     clippy::unnecessary_unwrap,
     reason = "Test-only file: the assertions and unwraps are the test."
 )]
-use burncloud_database::{create_default_database, Database, Result};
+use burncloud_database::Result;
+mod support;
 use std::time::{Duration, Instant};
+use support::create_test_database;
 use tokio::time::timeout;
 
 /// Performance and load tests for the default database location feature
@@ -16,7 +18,7 @@ async fn test_database_creation_performance() {
     // Test that database creation completes within reasonable time
     let start_time = Instant::now();
 
-    let result = timeout(Duration::from_secs(30), create_default_database()).await;
+    let result = timeout(Duration::from_secs(30), create_test_database()).await;
 
     match result {
         Ok(Ok(db)) => {
@@ -47,7 +49,7 @@ async fn test_database_creation_performance() {
 #[tokio::test]
 async fn test_concurrent_database_access() {
     // Test that multiple concurrent accesses don't cause issues
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     if let Ok(db) = db_result {
         // Create test table
@@ -123,7 +125,7 @@ async fn test_concurrent_database_access() {
 #[tokio::test]
 async fn test_large_dataset_operations() {
     // Test performance with a reasonably large dataset
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     if let Ok(db) = db_result {
         // Create test table
@@ -211,7 +213,7 @@ async fn test_database_initialization_performance() {
     let mut initialized_times = vec![];
     for _ in 0..num_iterations {
         let start = Instant::now();
-        let result = Database::new().await;
+        let result = create_test_database().await;
         let elapsed = start.elapsed();
 
         if let Ok(db) = result {
@@ -237,7 +239,7 @@ async fn test_database_initialization_performance() {
     let mut convenience_times = vec![];
     for _ in 0..num_iterations {
         let start = Instant::now();
-        let result = create_default_database().await;
+        let result = create_test_database().await;
         let elapsed = start.elapsed();
 
         if let Ok(db) = result {
@@ -264,7 +266,7 @@ async fn test_database_initialization_performance() {
 #[tokio::test]
 async fn test_memory_usage_stability() {
     // Test that repeated database operations don't cause memory leaks
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     if let Ok(db) = db_result {
         // Perform repeated operations to check for memory stability
@@ -311,7 +313,7 @@ async fn test_rapid_database_creation_and_destruction() {
     for i in 0..num_cycles {
         let start = Instant::now();
 
-        let db_result = create_default_database().await;
+        let db_result = create_test_database().await;
         if let Ok(db) = db_result {
             // Perform a quick operation to ensure it's functional
             let query_result = db.execute_query("SELECT 1").await;
@@ -346,21 +348,5 @@ async fn test_rapid_database_creation_and_destruction() {
     reason = "kept as a path-resolution reference for the tests above"
 )]
 fn get_test_default_path() -> Result<std::path::PathBuf> {
-    use burncloud_database::DatabaseError;
-    use std::path::PathBuf;
-
-    let db_dir = if cfg!(target_os = "windows") {
-        let user_profile = std::env::var("USERPROFILE")
-            .map_err(|e| DatabaseError::PathResolution(format!("USERPROFILE not found: {}", e)))?;
-        PathBuf::from(user_profile)
-            .join("AppData")
-            .join("Local")
-            .join("BurnCloud")
-    } else {
-        dirs::home_dir()
-            .ok_or_else(|| DatabaseError::PathResolution("Home directory not found".to_string()))?
-            .join(".burncloud")
-    };
-
-    Ok(db_dir.join("data.db"))
+    burncloud_database::get_default_database_path()
 }

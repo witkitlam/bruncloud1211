@@ -134,6 +134,10 @@ impl DeploymentEventStore {
         }
     }
 
+    async fn model_ids(&self) -> Vec<String> {
+        self.snapshots.read().await.keys().cloned().collect()
+    }
+
     // 插入一个 "queued" 状态的初始快照（部署刚入队时调用）
     pub(crate) async fn insert_queued(&self, model_id: &str) {
         // 获取写锁（await 因为 tokio RwLock 是异步的）
@@ -709,12 +713,34 @@ impl NodeDeploymentState {
         Ok(stopped)
     }
 
+    /// 服务退出时只停止当前部署服务登记过的本机模型进程。
+    pub(crate) async fn stop_all(&self) -> Result<(), DeploymentError> {
+        let mut first_error = None;
+        for model_id in self.events.model_ids().await {
+            match self.service.stop_model(&model_id).await {
+                Ok(true) => self.events.set_stopped(&model_id).await,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(%error, model = %model_id, "关闭服务时停止本机模型失败");
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     // 查询部署状态
     pub(crate) async fn status(&self, model_id: &str) -> Option<DeploymentSnapshot> {
         // 直接从事件存储读取快照
         self.events.get(model_id).await
     }
 }
+
+#[cfg(test)]
+#[path = "node_deployment_lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 // 向快照的事件队列追加一条事件，限制最大长度为 128
 fn push_event(snapshot: &mut DeploymentSnapshot, event: DeploymentEventRecord) {

@@ -211,17 +211,15 @@ async fn login(State(state): State<AppState>, Json(payload): Json<LoginDto>) -> 
     }
 }
 
-/// Persist minimal client state to `~/.burncloud/client_state.json` so the
+/// Persist minimal client state in the BurnCloud user data directory so the
 /// desktop client can resume an authenticated session after restart.
 /// File is created with 0o600 permissions on Unix (owner-only read/write).
 fn persist_client_state(username: &str, token: &str) {
-    use std::path::PathBuf;
-
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".burncloud");
-
-    if let Err(error) = std::fs::create_dir_all(&dir) {
+    let Some(dir) = dirs::data_local_dir().map(|path| path.join("BurnCloud")) else {
+        tracing::warn!("failed to resolve BurnCloud client-state directory");
+        return;
+    };
+    if let Err(error) = prepare_client_state_directory(&dir) {
         tracing::warn!(path = %dir.display(), %error, "failed to create client-state directory");
         return;
     }
@@ -233,18 +231,41 @@ fn persist_client_state(username: &str, token: &str) {
 
     if let Ok(content) = serde_json::to_string_pretty(&state) {
         let path = dir.join("client_state.json");
-        if std::fs::write(&path, content).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(error) =
-                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                {
-                    tracing::warn!(path = %path.display(), %error, "failed to restrict client-state permissions");
-                }
-            }
+        if let Err(error) = write_private_client_state(&path, content.as_bytes()) {
+            tracing::warn!(path = %path.display(), %error, "failed to persist client state");
         }
     }
+}
+
+fn prepare_client_state_directory(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_client_state(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 #[tracing::instrument(skip_all)]
@@ -302,3 +323,7 @@ async fn list_recharges(
         Err(e) => err(e).into_response(),
     }
 }
+
+#[cfg(test)]
+#[path = "user_state_tests.rs"]
+mod state_tests;

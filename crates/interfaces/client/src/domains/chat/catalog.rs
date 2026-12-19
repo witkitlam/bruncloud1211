@@ -26,6 +26,12 @@ pub(super) struct CatalogClient {
     base: Url,
 }
 
+#[derive(Deserialize)]
+struct StopLocalModelResponse {
+    model_id: String,
+    stopped: bool,
+}
+
 /// 每行均为累计快照，最后一行必须携带完成类型。
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct CatalogPage<T> {
@@ -97,6 +103,7 @@ pub(super) struct CatalogVersion {
 /// 目录查验通过的单个文件；不得把模型级路径交给另一个候选版本部署。
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct VerifiedVariant {
+    deployment_task_id: Option<String>,
     id: String,
     uri: String,
     sha256: String,
@@ -248,6 +255,8 @@ struct AutoDeployData {
     ready_to_chat: bool,
     #[serde(default)]
     model_download: Option<AutoDeployProgress>,
+    #[serde(default)]
+    runtime: Option<AutoDeployProgress>,
     deployment: Option<AutoDeployDeployment>,
     error: Option<RemoteHardwareError>,
 }
@@ -255,6 +264,8 @@ struct AutoDeployData {
 #[derive(Debug, Deserialize)]
 struct AutoDeployProgress {
     actual_sha256: Option<String>,
+    #[serde(default)]
+    error: Option<RemoteHardwareError>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +279,11 @@ struct AutoDeployDeployment {
 pub(super) enum DeploymentRestore {
     Ready {
         route_model_id: String,
+        actual_sha256: String,
+        local_path: String,
+    },
+    /// 本地工件已经校验通过，但历史部署任务不存在；只启动本地模型服务。
+    LocalStart {
         actual_sha256: String,
         local_path: String,
     },
@@ -361,6 +377,21 @@ pub(super) struct CatalogSelection {
     pub(super) version: CatalogVersion,
 }
 impl CatalogSelection {
+    /// 向已校验的本机版本提供入口；是否有旧部署任务由恢复阶段继续区分。
+    pub(super) fn installed_preferences(&self) -> Vec<SavedModelPreference> {
+        self.version
+            .verified_variants
+            .iter()
+            .filter_map(|file| {
+                let mut preference = SavedModelPreference::from_selection(self);
+                preference.deployment_task_id = file.deployment_task_id.clone();
+                preference.variant_id = Some(file.id.clone());
+                preference.checksum = Some(file.sha256.clone());
+                preference.is_valid().then_some(preference)
+            })
+            .collect()
+    }
+
     /// 来源、仓库和修订号共同决定身份。
     ///
     /// # Examples
@@ -405,6 +436,7 @@ pub(super) enum ArtifactStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 struct CatalogStatusVariant {
+    deployment_task_id: Option<String>,
     #[serde(flatten)]
     variant: ModelVariant,
     #[serde(default)]
@@ -512,6 +544,61 @@ fn validate_deployment_identity(
 }
 
 impl CatalogClient {
+    pub(super) async fn stop_local_model(&self, model_id: &str) -> Result<(), ChatError> {
+        let operation = Operation::Status;
+        if model_id.trim().is_empty() || model_id.chars().any(char::is_control) {
+            return Err(failure(
+                ErrorKind::InvalidParameter,
+                operation,
+                "模型 ID 无效".into(),
+            ));
+        }
+        let mut url = self
+            .base
+            .join("/console/api/node/deployments/")
+            .map_err(|error| failure(ErrorKind::InvalidParameter, operation, error.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| {
+                failure(
+                    ErrorKind::InvalidParameter,
+                    operation,
+                    "模型 ID URL 无效".into(),
+                )
+            })?
+            .pop_if_empty()
+            .push(model_id)
+            .push("stop");
+        let response = self
+            .download_client
+            .post(url)
+            .send()
+            .await
+            .map_err(|error| transport(error, operation))?;
+        if !response.status().is_success() {
+            return Err(failure(
+                ErrorKind::ExecutionFailed,
+                operation,
+                format!("停止旧模型失败：HTTP {}", response.status()),
+            ));
+        }
+        let result: StopLocalModelResponse = response.json().await.map_err(|error| {
+            failure(
+                ErrorKind::InvalidResult,
+                operation,
+                format!("停止旧模型响应无效：{error}"),
+            )
+        })?;
+        if result.model_id != model_id {
+            return Err(failure(
+                ErrorKind::InvalidResult,
+                operation,
+                "停止旧模型的身份不匹配".into(),
+            ));
+        }
+        let _ = result.stopped;
+        Ok(())
+    }
+
     pub(super) fn inference_http_client(&self) -> &Client {
         &self.inference_client
     }
@@ -808,6 +895,42 @@ impl CatalogClient {
         Ok(())
     }
 
+    /// 搜索时保留匹配的预置模型，避免同名外部仓库遮住已安装版本。
+    pub(super) async fn picker_models(
+        &self,
+        query: &str,
+        mut publish: impl FnMut(CatalogPage<CatalogModel>),
+    ) -> Result<(), ChatError> {
+        let query = query.trim();
+        if query.is_empty() {
+            return self.models(query, publish).await;
+        }
+
+        let mut presets = Vec::new();
+        self.models("", |page| presets = page.items).await?;
+        let query_lower = query.to_lowercase();
+        presets.retain(|model| {
+            [&model.id, &model.name, &model.model]
+                .iter()
+                .any(|value| value.to_lowercase().contains(&query_lower))
+        });
+        if !presets.is_empty() {
+            publish(CatalogPage {
+                items: presets.clone(),
+                kind: None,
+                done: false,
+            });
+        }
+
+        self.models(query, |mut page| {
+            let mut items = presets.clone();
+            items.append(&mut page.items);
+            page.items = items;
+            publish(page);
+        })
+        .await
+    }
+
     /// 一次状态查询返回资源与状态，预置项只发送其绑定标识。
     ///
     /// # Examples
@@ -819,8 +942,28 @@ impl CatalogClient {
         &self,
         model: &CatalogModel,
     ) -> Result<CatalogInspection, ChatError> {
+        self.inspect_catalog(model, false).await
+    }
+
+    /// 优先显示可恢复的本机版本，未安装时才等待网络查询。
+    pub(super) async fn inspect_picker(
+        &self,
+        model: &CatalogModel,
+    ) -> Result<CatalogInspection, ChatError> {
+        let local = self.inspect_catalog(model, true).await?;
+        if !local.version.verified_variants.is_empty() {
+            return Ok(local);
+        }
+        self.inspect(model).await
+    }
+
+    async fn inspect_catalog(
+        &self,
+        model: &CatalogModel,
+        local_only: bool,
+    ) -> Result<CatalogInspection, ChatError> {
         model.validate()?;
-        let params = if model.preset {
+        let mut params = if model.preset {
             vec![("preset", model.id.clone())]
         } else {
             vec![
@@ -829,6 +972,9 @@ impl CatalogClient {
                 ("revision", model.revision.clone()),
             ]
         };
+        if local_only {
+            params.push(("local_only", "true".into()));
+        }
         let mut result: CatalogStatusResponse = self
             .get("/api/models/status", &params, Operation::Status)
             .await?;
@@ -1121,8 +1267,13 @@ impl CatalogClient {
             }),
             identity_status: preset.then_some(IdentityStatus::Verified),
         };
-        let inspection = self.inspect(&catalog_model).await?;
         let has_saved_variant = preference.variant_id.is_some() && preference.checksum.is_some();
+        let inspection = self
+            .inspect_catalog(
+                &catalog_model,
+                preference.deployment_task_id.is_some() || has_saved_variant,
+            )
+            .await?;
         let exact_variant = has_saved_variant
             .then(|| {
                 inspection
@@ -1160,25 +1311,47 @@ impl CatalogClient {
             });
         };
         let Some(task_id) = preference.deployment_task_id.as_deref() else {
+            let deployment = if has_saved_variant {
+                match selection
+                    .version
+                    .verified_path(&variant)
+                    .map(str::to_string)
+                {
+                    Some(local_path) => DeploymentRestore::LocalStart {
+                        actual_sha256: variant.expected_sha256.clone(),
+                        local_path,
+                    },
+                    None => DeploymentRestore::RetryRequired,
+                }
+            } else {
+                DeploymentRestore::NotTracked
+            };
             return Ok(CatalogRestore {
                 selection,
-                deployment: if has_saved_variant {
-                    DeploymentRestore::RetryRequired
-                } else {
-                    DeploymentRestore::NotTracked
-                },
+                deployment,
             });
         };
         let mut data = match self.get_deployment_task(task_id).await {
             Ok(data) => data,
             Err(error) if error.kind == ErrorKind::NotFound => {
+                let deployment = if has_saved_variant {
+                    match selection
+                        .version
+                        .verified_path(&variant)
+                        .map(str::to_string)
+                    {
+                        Some(local_path) => DeploymentRestore::LocalStart {
+                            actual_sha256: variant.expected_sha256.clone(),
+                            local_path,
+                        },
+                        None => DeploymentRestore::RetryRequired,
+                    }
+                } else {
+                    DeploymentRestore::NotTracked
+                };
                 return Ok(CatalogRestore {
                     selection,
-                    deployment: if has_saved_variant {
-                        DeploymentRestore::RetryRequired
-                    } else {
-                        DeploymentRestore::NotTracked
-                    },
+                    deployment,
                 });
             }
             Err(error) => return Err(error),
@@ -1231,7 +1404,13 @@ impl CatalogClient {
                     "部署任务报告路由容量已满；未自动重新部署，请稍后重试。".into(),
                 )
             }
-            "failed" | "interrupted" => DeploymentRestore::RetryRequired,
+            "failed" | "interrupted" => {
+                if let Some(reason) = Self::non_retryable_restore_reason(&data) {
+                    DeploymentRestore::Hold(reason.into())
+                } else {
+                    DeploymentRestore::RetryRequired
+                }
+            }
             "succeeded" if data.ready_to_chat => {
                 let actual = data
                     .model_download
@@ -1275,6 +1454,26 @@ impl CatalogClient {
             selection,
             deployment,
         })
+    }
+
+    /// 判断失败任务是否属于不应在冷启动时自动重试的资源类错误。
+    fn non_retryable_restore_reason(data: &AutoDeployData) -> Option<&'static str> {
+        let errors = [
+            data.error.as_ref(),
+            data.model_download
+                .as_ref()
+                .and_then(|progress| progress.error.as_ref()),
+            data.runtime
+                .as_ref()
+                .and_then(|progress| progress.error.as_ref()),
+        ];
+        if errors.into_iter().flatten().any(|error| {
+            error.code == "insufficient_available_memory"
+                || error.message.contains("当前可用内存不足以安全启动")
+        }) {
+            return Some("当前可用内存不足以安全恢复该模型，请关闭其他占内存程序后手动重试；本次不会自动重新部署。");
+        }
+        None
     }
 
     async fn restore_local_deployment(
@@ -2371,6 +2570,9 @@ fn inspect_status_variants(
                 )
             })?;
             verified_variants.push(VerifiedVariant {
+                deployment_task_id: entry
+                    .deployment_task_id
+                    .filter(|id| valid_deployment_task_id(id)),
                 id: entry.variant.id.clone(),
                 uri: entry.variant.artifact_source.clone(),
                 sha256,

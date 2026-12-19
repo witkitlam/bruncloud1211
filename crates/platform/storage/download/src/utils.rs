@@ -158,14 +158,40 @@ pub(super) async fn existing_database_file(final_path: &str) -> Result<Option<Pa
         return Ok(None);
     }
 
-    match tokio::fs::metadata(&path).await {
-        Ok(metadata) if metadata.is_file() => Ok(Some(path)),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(DownloadError::Failed(format!(
-            "检查数据库下载文件失败：{error}"
-        ))),
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(DownloadError::Failed(format!(
+                "检查数据库下载文件失败：{error}"
+            )))
+        }
     }
+
+    let models_root = model_data_dir()?;
+    let canonical_root = match tokio::fs::canonicalize(&models_root).await {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(DownloadError::Failed(format!(
+                "检查模型数据目录失败：{error}"
+            )))
+        }
+    };
+    let canonical_file = match tokio::fs::canonicalize(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(DownloadError::Failed(format!(
+                "解析数据库下载文件失败：{error}"
+            )))
+        }
+    };
+    if !canonical_file.starts_with(&canonical_root) {
+        return Ok(None);
+    }
+    Ok(Some(path))
 }
 
 #[cfg(windows)]

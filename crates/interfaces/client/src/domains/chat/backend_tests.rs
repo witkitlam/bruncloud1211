@@ -1,9 +1,13 @@
 //! 可控后端、异步边界与真实组件事件的确定性回归，不访问网络或等待计时。
 use super::super::{
-    backend::{BackendFuture, Callback},
+    backend::{BackendFuture, Callback, ChatBackend, HttpBackend, LOCAL_DIGEST},
     catalog::{CatalogSelection, CatalogVersion, VersionStatus},
-    model::{GenerationRequest, InferenceMetrics, InitializationRequest, ModelVariant},
+    model::{
+        ChatModel, GenerationEvent, GenerationRequest, HistoryMessage, InferenceMetrics,
+        InitializationRequest, MessageRole, ModelVariant, PreparedModel,
+    },
     page::BackendHandle,
+    state::ReasoningEffort,
 };
 use super::*;
 use std::{
@@ -11,12 +15,244 @@ use std::{
     rc::Rc,
 };
 
+#[tokio::test]
+async fn taskless_local_restore_returns_the_runtime_model_id_after_router_is_routable() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("测试监听");
+    let base = format!("http://{}", listener.local_addr().expect("测试地址"));
+    let response = |model_id: &str, route_status: &str| {
+        format!(
+            r#"{{"model_id":"{model_id}","status":"ready","route_status":"{route_status}","route_attachment_id":1,"capacity":null,"stage":"ready","state":"ready","endpoint":"http://127.0.0.1:1","pid":1,"last_heartbeat_unix_ms":1,"error":null,"events":[]}}"#
+        )
+    };
+    let task = tokio::spawn(async move {
+        for body in [response("model", "routable"), response("model", "routable")] {
+            let (mut stream, _) = listener.accept().await.expect("请求");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.expect("读取请求");
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            stream.write_all(reply.as_bytes()).await.expect("响应");
+        }
+    });
+
+    let _restore = RestoreLocalInferenceEnvironment {
+        server_url: std::env::var_os("BURNCLOUD_SERVER_URL"),
+        api_token: std::env::var_os("BURNCLOUD_API_TOKEN"),
+    };
+    std::env::set_var("BURNCLOUD_SERVER_URL", &base);
+    std::env::remove_var("BURNCLOUD_API_TOKEN");
+    let variant = ModelVariant {
+        id: "model.gguf".into(),
+        quantization: "Q4_K_M".into(),
+        runtime: "llama.cpp".into(),
+        artifact_source: "https://huggingface.co/example/model.gguf".into(),
+        expected_sha256: LOCAL_DIGEST.into(),
+        ram_bytes: 1,
+        vram_bytes: 0,
+        disk_bytes: 1,
+        file_size_bytes: Some(1),
+    };
+    let prepared = PreparedModel {
+        model: ChatModel {
+            id: "catalog:model".into(),
+            name: "本地模型".into(),
+            description: "测试".into(),
+            updated_at: None,
+            variants: vec![variant.clone()],
+            catalog_selection: Some(CatalogSelection {
+                name: "本地模型".into(),
+                preset: None,
+                version: CatalogVersion {
+                    name: "本地模型".into(),
+                    model: "example/model".into(),
+                    source: "huggingface".into(),
+                    revision: "main".into(),
+                    resource_url: "https://huggingface.co/example/model".into(),
+                    variants: vec![variant.clone()],
+                    verified_variants: Vec::new(),
+                },
+            }),
+        },
+        variant,
+        actual_sha256: LOCAL_DIGEST.into(),
+        local_path: "/tmp/model.gguf".into(),
+        route_model_id: None,
+    };
+    let backend = HttpBackend::default();
+    let restored = backend
+        .restore_local_model(prepared)
+        .await
+        .expect("已安装模型启动并接入 Router");
+    assert_eq!(restored.route_model_id.as_deref(), Some("model"));
+    task.abort();
+}
+
+struct RestoreLocalInferenceEnvironment {
+    server_url: Option<std::ffi::OsString>,
+    api_token: Option<std::ffi::OsString>,
+}
+
+impl Drop for RestoreLocalInferenceEnvironment {
+    fn drop(&mut self) {
+        restore_environment("BURNCLOUD_SERVER_URL", self.server_url.take());
+        restore_environment("BURNCLOUD_API_TOKEN", self.api_token.take());
+    }
+}
+
+fn restore_environment(name: &str, value: Option<std::ffi::OsString>) {
+    match value {
+        Some(value) => std::env::set_var(name, value),
+        None => std::env::remove_var(name),
+    }
+}
+
 fn backend_error(kind: ErrorKind, operation: Operation) -> ChatError {
     ChatError {
         kind,
         operation,
         reason: "受控后端失败".into(),
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "需要本机 BurnCloud GUI 服务、已部署 Qwen3 0.6B 与可用 Router"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "实机多轮路由验收需要按用户顺序保留完整请求和响应断言"
+)]
+async fn live_client_backend_returns_real_local_router_responses_across_turns() {
+    let _restore = RestoreLocalInferenceEnvironment {
+        server_url: std::env::var_os("BURNCLOUD_SERVER_URL"),
+        api_token: std::env::var_os("BURNCLOUD_API_TOKEN"),
+    };
+    std::env::set_var("BURNCLOUD_SERVER_URL", "http://127.0.0.1:3000");
+    std::env::remove_var("BURNCLOUD_API_TOKEN");
+
+    let variant = ModelVariant {
+        id: "Qwen_Qwen3-0.6B-Q4_K_M.gguf".into(),
+        quantization: "Q4_K_M".into(),
+        runtime: "llama.cpp".into(),
+        artifact_source: "https://hf-mirror.com/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q4_K_M.gguf".into(),
+        expected_sha256:
+            "sha256:9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14".into(),
+        ram_bytes: 8 * super::super::model::GIB,
+        vram_bytes: 4 * super::super::model::GIB,
+        disk_bytes: 4 * super::super::model::GIB,
+        file_size_bytes: Some(484_220_320),
+    };
+    let models_directory = std::env::var_os("BURNCLOUD_MODEL_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::data_local_dir().map(|directory| directory.join("BurnCloud/models")))
+        .expect("BurnCloud 模型目录");
+    let local_path = models_directory
+        .join("hf-mirror/bartowski_Qwen_Qwen3-0.6B-GGUF/main")
+        .join("9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14")
+        .join("Qwen_Qwen3-0.6B-Q4_K_M.gguf");
+    let model = ChatModel {
+        id: "qwen3-0.6b-live-router-test".into(),
+        name: "Qwen3 0.6B 本机验收".into(),
+        description: "本机路由真实推理验收".into(),
+        updated_at: None,
+        variants: vec![variant.clone()],
+        catalog_selection: Some(CatalogSelection {
+            name: "Qwen3 0.6B 本机验收".into(),
+            preset: Some("qwen3-0.6b".into()),
+            version: CatalogVersion {
+                name: "Qwen3 0.6B 本机验收".into(),
+                model: "bartowski/Qwen_Qwen3-0.6B-GGUF".into(),
+                revision: "main".into(),
+                source: "hf-mirror".into(),
+                resource_url: "https://hf-mirror.com/bartowski/Qwen_Qwen3-0.6B-GGUF".into(),
+                variants: vec![variant.clone()],
+                verified_variants: Vec::new(),
+            },
+        }),
+    };
+    let prepared = PreparedModel {
+        model,
+        variant,
+        actual_sha256: "sha256:9acfc1e001311f34b4252001b626f2e466d592a42065f66571bff3790d4e1b14"
+            .into(),
+        local_path: local_path.to_string_lossy().into_owned(),
+        route_model_id: Some("Qwen_Qwen3-0.6B-Q4_K_M".into()),
+    };
+    let backend = HttpBackend::default();
+    let first_events = Rc::new(RefCell::new(Vec::new()));
+    let first_sink = Rc::clone(&first_events);
+    let first = backend
+        .generate(
+            GenerationRequest {
+                prepared: prepared.clone(),
+                messages: vec![HistoryMessage {
+                    role: MessageRole::User,
+                    content: "请记住编号：雾灯 27。只回复：已记住。".into(),
+                }],
+                reasoning_effort: ReasoningEffort::Low,
+                continue_incomplete: false,
+            },
+            Box::new(move |event| first_sink.borrow_mut().push(event)),
+        )
+        .await
+        .expect("首轮真实 Router 推理必须成功");
+    let _metrics = first;
+    let first_reply = first_events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            GenerationEvent::Content(content) | GenerationEvent::ReplaceContent(content) => {
+                Some(content.as_str())
+            }
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(!first_reply.trim().is_empty(), "首轮应有非空真实输出");
+
+    let second_events = Rc::new(RefCell::new(Vec::new()));
+    let second_sink = Rc::clone(&second_events);
+    let second = backend
+        .generate(
+            GenerationRequest {
+                prepared,
+                messages: vec![
+                    HistoryMessage {
+                        role: MessageRole::User,
+                        content: "请记住编号：雾灯 27。只回复：已记住。".into(),
+                    },
+                    HistoryMessage {
+                        role: MessageRole::Assistant,
+                        content: first_reply,
+                    },
+                    HistoryMessage {
+                        role: MessageRole::User,
+                        content: "前面编号是多少？只回答数字。".into(),
+                    },
+                ],
+                reasoning_effort: ReasoningEffort::Low,
+                continue_incomplete: false,
+            },
+            Box::new(move |event| second_sink.borrow_mut().push(event)),
+        )
+        .await
+        .expect("第二轮真实 Router 推理必须成功");
+    let _metrics = second;
+    let second_reply = second_events
+        .borrow()
+        .iter()
+        .filter_map(|event| match event {
+            GenerationEvent::Content(content) | GenerationEvent::ReplaceContent(content) => {
+                Some(content.as_str())
+            }
+            _ => None,
+        })
+        .collect::<String>();
+    assert!(second_reply.contains("27"), "多轮上下文应保留本轮编号");
 }
 
 #[test]
@@ -42,6 +278,13 @@ fn selection_queries_are_numbered_block_send_and_expose_failures() {
     let mut state = chat();
     state.set_draft("保留草稿".into());
     let old = state.begin_selection(MODEL).expect("选择");
+    assert!(
+        !state.can_switch_conversations(),
+        "普通状态查询期间保持原导航约束"
+    );
+    let conversation_count = state.conversations().len();
+    state.new_conversation();
+    assert_eq!(state.conversations().len(), conversation_count);
     assert!(!state.can_send());
     assert!(state.send_message().is_none());
     let current = state.begin_selection(READY_MODEL).expect("重新选择");

@@ -3,7 +3,7 @@ use crate::types::{MemoryInfo, MonitorError};
 #[cfg(windows)]
 use winapi::um::sysinfoapi::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::fs;
 
 /// 内存数据收集器
@@ -21,7 +21,11 @@ impl MemoryCollector {
         {
             self.collect_windows().await
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            self.collect_macos().await
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             self.collect_unix().await
         }
@@ -49,7 +53,21 @@ impl MemoryCollector {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    async fn collect_macos(&self) -> Result<MemoryInfo, MonitorError> {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+
+        let total = system.total_memory();
+        if total == 0 {
+            return Err(MonitorError::NotAvailable);
+        }
+        let available = system.available_memory().min(total);
+        let used = total.saturating_sub(available);
+        Ok(MemoryInfo::new(total, used, available))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     async fn collect_unix(&self) -> Result<MemoryInfo, MonitorError> {
         let meminfo_content = fs::read_to_string("/proc/meminfo").map_err(|e| {
             MonitorError::CollectionFailed(format!("Failed to read /proc/meminfo: {}", e))
@@ -100,7 +118,11 @@ impl MemoryCollector {
         {
             self.get_detailed_info_windows().await
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            self.get_detailed_info_macos().await
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             self.get_detailed_info_unix().await
         }
@@ -121,7 +143,31 @@ impl MemoryCollector {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    async fn get_detailed_info_macos(&self) -> Result<DetailedMemoryInfo, MonitorError> {
+        let mut system = sysinfo::System::new();
+        system.refresh_memory();
+
+        let total = system.total_memory();
+        if total == 0 {
+            return Err(MonitorError::NotAvailable);
+        }
+        let available = system.available_memory().min(total);
+        let used = total.saturating_sub(available);
+        let swap_total = system.total_swap();
+        let swap_used = system.used_swap().min(swap_total);
+        let swap_free = swap_total.saturating_sub(swap_used);
+
+        Ok(DetailedMemoryInfo {
+            memory: MemoryInfo::new(total, used, available),
+            swap_total,
+            swap_used,
+            swap_free,
+            swap_usage_percent: crate::collectors::usage_percent(swap_used, swap_total),
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     async fn get_detailed_info_unix(&self) -> Result<DetailedMemoryInfo, MonitorError> {
         let meminfo_content = fs::read_to_string("/proc/meminfo").map_err(|e| {
             MonitorError::CollectionFailed(format!("Failed to read /proc/meminfo: {}", e))

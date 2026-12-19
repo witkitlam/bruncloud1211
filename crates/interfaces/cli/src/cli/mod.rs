@@ -11,3 +11,5 @@ pub(crate) mod token;
 pub(crate) mod user;
 
 mod terminal;
+
+pub(crate) use terminal::configure_local_runtime_auth;

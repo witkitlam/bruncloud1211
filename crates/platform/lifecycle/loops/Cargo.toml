@@ -19,6 +19,7 @@ reqwest = { workspace = true, features = ["blocking", "rustls-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 walkdir = "2.5"
+sysinfo.workspace = true
 
 [lints]
 workspace = true

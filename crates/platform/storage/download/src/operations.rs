@@ -64,23 +64,24 @@ impl DownloadManager {
         let executor = Arc::new(ExecutorRuntime::start().await?);
         let task_states = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let cancellation = CancellationToken::new();
-        let mut manager = Self {
+        let manager = Self {
             executor,
             db,
             task_states,
             start_lock: tokio::sync::Mutex::new(()),
             task_lock: Arc::new(tokio::sync::Mutex::new(())),
             cancellation,
-            monitor: None,
+            monitor: tokio::sync::Mutex::new(None),
         };
         let executor = Arc::clone(&manager.executor);
         let db = Arc::clone(&manager.db);
         let task_states = Arc::clone(&manager.task_states);
         let task_lock = Arc::clone(&manager.task_lock);
         let cancellation = manager.cancellation.clone();
-        manager.monitor = Some(tokio::spawn(async move {
+        let monitor = tokio::spawn(async move {
             monitor_loop(executor, db, task_states, task_lock, cancellation).await;
-        }));
+        });
+        *manager.monitor.lock().await = Some(monitor);
 
         Ok(manager)
     }
@@ -106,34 +107,70 @@ impl DownloadManager {
     /// # 注意
     ///
     /// 调用方应在不再提交下载任务时关闭管理器；关闭会取消并等待监控循环。
-    pub async fn shutdown(&mut self) -> Result<()> {
+    pub async fn shutdown(&self) -> Result<()> {
         self.cancellation.cancel();
-        let monitor_result = match self.monitor.take() {
+        let monitor = self.monitor.lock().await.take();
+        let monitor_result = match monitor {
             Some(monitor) => monitor
                 .await
                 .map_err(|error| executor_error("等待下载监控循环退出失败", error)),
             None => Ok(()),
         };
+        let task_result = self.cancel_active_tasks_after_shutdown().await;
         let executor_result = self.executor.shutdown().await;
 
-        let result = match (monitor_result, executor_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(monitor_error), Err(executor_error)) => {
-                tracing::error!(
-                    monitor_error = ?monitor_error,
-                    executor_error = ?executor_error,
-                    "关闭下载管理器时监控与执行器均失败"
-                );
-                Err(executor_message(format!(
-                    "{monitor_error}；关闭执行器也失败：{executor_error}"
-                )))
-            }
-        };
+        let result = combine_shutdown_results(
+            combine_shutdown_results(monitor_result, task_result),
+            executor_result,
+        );
         if let Err(error) = &result {
             tracing::error!(error = ?error, "关闭下载管理器失败");
         }
         result
+    }
+
+    async fn cancel_active_tasks_after_shutdown(&self) -> Result<()> {
+        let task_ids = {
+            let states = self.task_states.lock().await;
+            states
+                .iter()
+                .filter(|(_, state)| {
+                    !matches!(
+                        state.status,
+                        DownloadTaskStatus::Succeeded
+                            | DownloadTaskStatus::Failed
+                            | DownloadTaskStatus::Cancelled
+                    )
+                })
+                .map(|(task_id, _)| *task_id)
+                .collect::<Vec<_>>()
+        };
+
+        let mut first_error = None;
+        for task_id in task_ids {
+            let result = self.mark_task_cancelled_after_shutdown(task_id).await;
+            if let Err(error) = result {
+                tracing::error!(task_id, error = ?error, "关闭下载器时取消活动任务失败");
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn mark_task_cancelled_after_shutdown(&self, task_id: i64) -> Result<()> {
+        let _task_guard = self.task_lock.lock().await;
+        self.db.mark_cancelled(task_id).await?;
+        let waiters = self
+            .task_states
+            .lock()
+            .await
+            .remove(&task_id)
+            .map(|mut state| std::mem::take(&mut state.waiters))
+            .unwrap_or_default();
+        notify_cancelled_waiters(task_id, waiters).await;
+        Ok(())
     }
 
     /// 查询 edl 子进程是否仍在运行。
@@ -1172,6 +1209,23 @@ async fn receive_result(
         Ok(Ok(path)) => Ok(path),
         Ok(Err(error)) => Err(DownloadError::Failed(error)),
         Err(_) => Err(DownloadError::NotificationClosed),
+    }
+}
+
+fn combine_shutdown_results(monitor_result: Result<()>, executor_result: Result<()>) -> Result<()> {
+    match (monitor_result, executor_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(monitor_error), Err(executor_error)) => {
+            tracing::error!(
+                monitor_error = ?monitor_error,
+                executor_error = ?executor_error,
+                "关闭下载管理器时监控与执行器均失败"
+            );
+            Err(executor_message(format!(
+                "{monitor_error}；关闭执行器也失败：{executor_error}"
+            )))
+        }
     }
 }
 

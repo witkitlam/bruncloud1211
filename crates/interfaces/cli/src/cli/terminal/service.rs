@@ -138,11 +138,13 @@ pub(super) async fn connect_or_start(profile: &Profile) -> Result<(reqwest::Clie
 
 pub(super) async fn stop(profile: &Profile) -> Result<()> {
     let Some(identity) = profile.identity()? else {
-        println!("本机后台未运行。");
+        profile.request_stop_before_start()?;
+        println!("本机后台尚未完成启动，已记录停止请求。");
         return Ok(());
     };
     if !healthy(profile, &identity).await {
-        println!("本机后台未运行。");
+        profile.request_stop_before_start()?;
+        println!("本机后台正在启动，已记录停止请求。");
         return Ok(());
     }
     profile.request_stop(&identity)?;
@@ -159,8 +161,10 @@ pub(super) async fn stop(profile: &Profile) -> Result<()> {
 pub(super) async fn wait_for_stop(profile: &Profile, identity: &ServiceIdentity) -> Result<()> {
     loop {
         if profile.stop_request()?.is_some_and(|stop| {
-            stop.instance_id == identity.instance_id && stop.port == identity.port
+            (stop.instance_id.is_empty() && stop.port == 0)
+                || (stop.instance_id == identity.instance_id && stop.port == identity.port)
         }) {
+            profile.clear_stop_request()?;
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -206,5 +210,20 @@ mod tests {
         });
         assert!(!healthy(&profile, &identity).await);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_requested_before_start_is_consumed_without_waiting_for_the_start_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile::new(Some(directory.path().join("profile"))).unwrap();
+        let identity = ServiceIdentity {
+            instance_id: "started-after-stop".into(),
+            port: 1234,
+        };
+
+        profile.request_stop_before_start().unwrap();
+        wait_for_stop(&profile, &identity).await.unwrap();
+
+        assert!(profile.stop_request().unwrap().is_none());
     }
 }

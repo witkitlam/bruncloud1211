@@ -16,6 +16,7 @@ const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_TOKENS: u32 = 4096;
 const MAX_AUTO_CONTINUATIONS: usize = 3;
+const MIN_OUTPUT_TOKENS: usize = 512;
 const CONTEXT_SAFETY_MARGIN: usize = 512;
 const SUMMARY_OUTPUT_TOKENS: u32 = 1024;
 const CONTINUATION_INSTRUCTION: &str = "请从上一条回复结束处继续，不要重复已经完成的内容。";
@@ -219,7 +220,7 @@ async fn generate_with_client_and_policy(
         request.prepared.model.name.as_str()
     };
     let identity_instruction = model_identity_instruction(display_name)?;
-    let mut messages = request
+    let messages = request
         .messages
         .into_iter()
         .map(router_message)
@@ -239,8 +240,8 @@ async fn generate_with_client_and_policy(
         retry_settings,
         retry_state: &mut retry_state,
     };
-    if let Some(context_client) = context_client {
-        messages = prepare_context_messages(
+    let (messages, max_output_tokens) = if let Some(context_client) = context_client {
+        prepare_context_messages(
             context_client,
             &mut stream_context,
             model,
@@ -249,8 +250,10 @@ async fn generate_with_client_and_policy(
             request.continue_incomplete,
             &mut callback,
         )
-        .await?;
-    }
+        .await?
+    } else {
+        (messages, MAX_OUTPUT_TOKENS)
+    };
     let messages = prepend_system_message(identity_instruction, messages);
     let mut visible_content = String::new();
     let initial_result = {
@@ -260,7 +263,14 @@ async fn generate_with_client_and_policy(
             }
             callback(event);
         };
-        run_generation(&mut stream_context, model, messages.clone(), &mut observe).await
+        run_generation(
+            &mut stream_context,
+            model,
+            messages.clone(),
+            &mut observe,
+            max_output_tokens,
+        )
+        .await
     };
     match initial_result {
         Ok(_) => Ok(None),
@@ -268,7 +278,14 @@ async fn generate_with_client_and_policy(
             if !visible_content.is_empty()
                 && matches!(error.kind, ErrorKind::NotConnected | ErrorKind::Timeout) =>
         {
-            let candidate = run_generation(&mut stream_context, model, messages, &mut |_| {}).await;
+            let candidate = run_generation(
+                &mut stream_context,
+                model,
+                messages,
+                &mut |_| {},
+                max_output_tokens,
+            )
+            .await;
             match candidate {
                 Ok(candidate) if !candidate.is_empty() => {
                     callback(GenerationEvent::ReplaceContent(candidate));
@@ -349,7 +366,7 @@ async fn context_budget_with_identity(
 
 fn context_input_limit(n_ctx: usize) -> Result<usize, ChatError> {
     n_ctx
-        .checked_sub(MAX_OUTPUT_TOKENS as usize)
+        .checked_sub(MIN_OUTPUT_TOKENS)
         .and_then(|value| value.checked_sub(CONTEXT_SAFETY_MARGIN))
         .filter(|value| *value > 0)
         .ok_or_else(|| {
@@ -358,6 +375,30 @@ fn context_input_limit(n_ctx: usize) -> Result<usize, ChatError> {
                 "模型上下文窗口不足以保留回复和安全余量；草稿已保留。",
             )
         })
+}
+
+fn context_output_limit(n_ctx: usize, input_tokens: usize) -> Result<u32, ChatError> {
+    let available = n_ctx
+        .checked_sub(input_tokens)
+        .and_then(|value| value.checked_sub(CONTEXT_SAFETY_MARGIN))
+        .filter(|value| *value >= MIN_OUTPUT_TOKENS)
+        .ok_or_else(|| {
+            failure(
+                ErrorKind::ContextBudget,
+                "模型上下文窗口不足以保留回复和安全余量；草稿已保留。",
+            )
+        })?;
+    Ok(available.min(MAX_OUTPUT_TOKENS as usize) as u32)
+}
+
+fn context_with_output_limit(
+    messages: Vec<RouterMessage>,
+    budget: super::catalog::ContextBudget,
+) -> Result<(Vec<RouterMessage>, u32), ChatError> {
+    Ok((
+        messages,
+        context_output_limit(budget.n_ctx, budget.input_tokens)?,
+    ))
 }
 
 fn context_tail_start(messages: &[RouterMessage], continue_incomplete: bool) -> usize {
@@ -394,7 +435,7 @@ async fn prepare_context_messages<F>(
     messages: Vec<RouterMessage>,
     continue_incomplete: bool,
     callback: &mut F,
-) -> Result<Vec<RouterMessage>, ChatError>
+) -> Result<(Vec<RouterMessage>, u32), ChatError>
 where
     F: FnMut(GenerationEvent),
 {
@@ -402,7 +443,7 @@ where
         context_budget_with_identity(budget_client, model, identity_instruction, &messages).await?;
     let full_limit = context_input_limit(full_budget.n_ctx)?;
     if full_budget.input_tokens <= full_limit {
-        return Ok(messages);
+        return context_with_output_limit(messages, full_budget);
     }
 
     let tail_start = context_tail_start(&messages, continue_incomplete);
@@ -446,6 +487,9 @@ where
         {
             let summary_limit = context_input_limit(summary_budget.n_ctx)?;
             if summary_budget.input_tokens <= summary_limit {
+                let summary_max_tokens =
+                    context_output_limit(summary_budget.n_ctx, summary_budget.input_tokens)?
+                        .min(SUMMARY_OUTPUT_TOKENS);
                 callback(GenerationEvent::Status("正在压缩较早的完整对话…".into()));
                 let mut summary_callback = |event| match event {
                     GenerationEvent::Status(_) | GenerationEvent::Notice(_) => callback(event),
@@ -458,7 +502,7 @@ where
                     model,
                     prepend_system_message(identity_instruction.clone(), summary_prompt_messages),
                     &mut summary_callback,
-                    SUMMARY_OUTPUT_TOKENS,
+                    summary_max_tokens,
                 )
                 .await
                 {
@@ -480,7 +524,7 @@ where
                             if compacted_budget.input_tokens
                                 <= context_input_limit(compacted_budget.n_ctx)?
                             {
-                                return Ok(compacted);
+                                return context_with_output_limit(compacted, compacted_budget);
                             }
                         }
                     }
@@ -509,7 +553,7 @@ where
                     "较早对话摘要未能完成，已回退到最近 {retained_pairs} 个完整轮次；界面历史未修改。"
                 )
             }));
-            return Ok(recent);
+            return context_with_output_limit(recent, budget);
         }
     }
 
@@ -529,11 +573,12 @@ async fn run_generation<F>(
     model: &str,
     messages: Vec<RouterMessage>,
     callback: &mut F,
+    max_tokens: u32,
 ) -> Result<String, ChatError>
 where
     F: FnMut(GenerationEvent),
 {
-    run_generation_with_limit(stream_context, model, messages, callback, MAX_OUTPUT_TOKENS).await
+    run_generation_with_limit(stream_context, model, messages, callback, max_tokens).await
 }
 
 #[allow(
@@ -626,13 +671,8 @@ where
         let error = serde_json::from_slice::<SseEnvelope>(&body)
             .ok()
             .and_then(|envelope| envelope.error);
-        if is_local_model_busy(status, error.as_ref()) {
-            return Err(failure(
-                ErrorKind::ExecutionFailed,
-                "当前本地模型繁忙，请稍后重试",
-            ));
-        }
-        let is_scheduler_busy = is_scheduler_busy(status, error.as_ref());
+        let local_busy = is_local_model_busy(status, error.as_ref());
+        let is_scheduler_busy = local_busy || is_scheduler_busy(status, error.as_ref());
         let retry_delay = is_scheduler_busy
             .then(|| {
                 scheduler_retry_delay(
@@ -656,11 +696,22 @@ where
             continue;
         }
 
-        let mut reason = summarize_http_error(
-            status.as_u16(),
-            error.as_ref(),
-            retry_after.map(duration_seconds_ceil),
-        );
+        let mut reason = if local_busy {
+            format!(
+                "本地模型仍繁忙；{}",
+                summarize_http_error(
+                    status.as_u16(),
+                    error.as_ref(),
+                    retry_after.map(duration_seconds_ceil),
+                )
+            )
+        } else {
+            summarize_http_error(
+                status.as_u16(),
+                error.as_ref(),
+                retry_after.map(duration_seconds_ceil),
+            )
+        };
         if is_scheduler_busy {
             if retry_after.is_some_and(|delay| {
                 delay
@@ -1021,7 +1072,7 @@ fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<std
     )
 }
 
-// 本地推理槽位已满时应提示用户，而不是按路由器无可用通道策略自动重试。
+// 本地推理槽位已满单独分类，随后按服务器给出的短等待时间有限重试。
 fn is_local_model_busy(status: reqwest::StatusCode, error: Option<&SseError>) -> bool {
     status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         && error.is_some_and(|error| error.code.as_deref() == Some("local_model_busy"))
@@ -1030,8 +1081,9 @@ fn is_local_model_busy(status: reqwest::StatusCode, error: Option<&SseError>) ->
 fn is_scheduler_busy(status: reqwest::StatusCode, error: Option<&SseError>) -> bool {
     status == reqwest::StatusCode::SERVICE_UNAVAILABLE
         && error.is_some_and(|error| {
-            error.code.as_deref() == Some("no_available_channels")
-                && error.rejected_by.as_deref() == Some("scheduler")
+            (error.code.as_deref() == Some("no_available_channels")
+                && error.rejected_by.as_deref() == Some("scheduler"))
+                || error.code.as_deref() == Some("local_model_busy")
         })
 }
 

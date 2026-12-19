@@ -7,6 +7,7 @@ use super::{
         Operation, Platform as DemoPlatform, PreparationEvent, PreparationStage, PreparedModel,
         GIB,
     },
+    preference::SavedModelPreference,
     state::{ChatAction, ChatState, GenerationPlan, ReasoningEffort},
 };
 
@@ -265,6 +266,123 @@ fn selected_catalog_model_resolution_populates_variants_and_hardware() {
         "Qwen3-8B-GGUF/qwen3-8b-q4_k_m.gguf"
     );
     assert_eq!(preparation.hardware.max_vram(), Some(8 * GIB));
+}
+
+#[test]
+fn ready_conversation_can_start_another_catalog_model() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    let run = state
+        .accept_catalog(
+            CatalogSelection {
+                name: "Qwen3-1.7B".into(),
+                preset: Some("qwen3-1.7b".into()),
+                version: CatalogVersion {
+                    verified_variants: Vec::new(),
+                    name: "Qwen3-1.7B".into(),
+                    model: "unsloth/Qwen3-1.7B-GGUF".into(),
+                    source: "hf-mirror".into(),
+                    revision: "main".into(),
+                    resource_url: "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF".into(),
+                    variants: Vec::new(),
+                },
+            },
+            VersionStatus::Downloadable,
+            Vec::new(),
+        )
+        .expect("已就绪会话可准备第二模型");
+    assert_eq!(state.preparation().expect("新模型准备卡").run_id, run);
+    assert_eq!(
+        state.preparation().expect("准备卡").stage,
+        PreparationStage::Detecting
+    );
+}
+
+#[test]
+fn developing_provider_with_downloadable_artifact_can_start_preparation() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    let variant = ModelVariant {
+        id: "Qwen3-1.7B-GGUF/Qwen3-1.7B-Q4_K_M.gguf".into(),
+        quantization: "Q4_K_M".into(),
+        runtime: "llama.cpp".into(),
+        artifact_source:
+            "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf"
+                .into(),
+        expected_sha256: format!("sha256:{}", "a".repeat(64)),
+        ram_bytes: 4 * GIB,
+        vram_bytes: 0,
+        disk_bytes: 2 * GIB,
+        file_size_bytes: Some(2 * GIB),
+    };
+    let run = state.accept_catalog(
+        CatalogSelection {
+            name: "Qwen3-1.7B".into(),
+            preset: Some("qwen3-1.7b".into()),
+            version: CatalogVersion {
+                verified_variants: Vec::new(),
+                name: "Qwen3-1.7B".into(),
+                model: "unsloth/Qwen3-1.7B-GGUF".into(),
+                source: "hf-mirror".into(),
+                revision: "main".into(),
+                resource_url: "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF".into(),
+                variants: vec![variant.clone()],
+            },
+        },
+        VersionStatus::Developing,
+        vec![variant],
+    );
+    assert!(run.is_some(), "有可信下载工件时不应被远端服务状态阻止");
+    assert_eq!(
+        state.preparation().expect("准备卡").stage,
+        PreparationStage::Detecting
+    );
+}
+
+#[test]
+fn selecting_new_catalog_model_keeps_existing_ready_conversation_usable() {
+    let mut state = chat();
+    assert!(select(&mut state, READY_MODEL));
+    state.set_draft("原模型的问题".into());
+    let plan = match state.send_message() {
+        Some(ChatAction::Generate(plan)) => plan,
+        _ => panic!("原模型应开始对话"),
+    };
+    assert!(state.complete_generation(&plan, Ok(None)));
+    let original_id = state.active_conversation().expect("原会话").id.clone();
+
+    let run_id = state
+        .accept_catalog(
+            CatalogSelection {
+                name: "Qwen3-1.7B".into(),
+                preset: Some("qwen3-1.7b".into()),
+                version: CatalogVersion {
+                    verified_variants: Vec::new(),
+                    name: "Qwen3-1.7B".into(),
+                    model: "unsloth/Qwen3-1.7B-GGUF".into(),
+                    source: "hf-mirror".into(),
+                    revision: "main".into(),
+                    resource_url: "https://hf-mirror.com/unsloth/Qwen3-1.7B-GGUF".into(),
+                    variants: Vec::new(),
+                },
+            },
+            VersionStatus::Downloadable,
+            Vec::new(),
+        )
+        .expect("启动新模型准备");
+    assert_ne!(state.active_conversation().expect("新会话").id, original_id);
+    assert_eq!(state.conversations().len(), 2);
+    assert_eq!(
+        state.preparation_by_run(run_id).expect("下载任务").stage,
+        PreparationStage::Detecting
+    );
+    assert!(state.select_conversation(&original_id));
+    assert_eq!(state.selected_model_id(), Some(READY_MODEL));
+    state.set_draft("下载期间继续旧会话".into());
+    assert!(matches!(
+        state.send_message(),
+        Some(ChatAction::Generate(_))
+    ));
 }
 
 #[test]
@@ -1325,6 +1443,7 @@ fn copy_and_thinking_only_modify_the_target_assistant_message() {
     assert!(state.generation_event(&plan, GenerationEvent::Thinking("思考".into())));
     assert!(state.complete_generation(&plan, Ok(None)));
     let id = state.active_conversation().expect("会话").id.clone();
+    assert!(!state.active_conversation().expect("会话").messages[1].thinking_open);
     assert!(state.mark_message_copied(&id, 1, true));
     assert!(state.active_conversation().expect("会话").messages[1].copied);
     assert!(!state.mark_message_copied(&id, 0, true));
@@ -1332,7 +1451,7 @@ fn copy_and_thinking_only_modify_the_target_assistant_message() {
     assert!(!state.mark_message_copied(&id, 99, true));
     assert!(!state.generation_event(&plan, GenerationEvent::Thinking("思考".into())));
     assert!(state.toggle_thinking(&id, 1));
-    assert!(!state.active_conversation().expect("会话").messages[1].thinking_open);
+    assert!(state.active_conversation().expect("会话").messages[1].thinking_open);
     assert!(!state.toggle_thinking(&id, 0));
 }
 
@@ -1546,6 +1665,48 @@ fn historical_cards_and_out_of_phase_digest_events_cannot_drive_the_current_task
     assert_eq!(
         state.preparation().expect("流程").stage,
         PreparationStage::Failed
+    );
+}
+
+#[test]
+fn switching_models_moves_an_old_preparation_card_to_its_own_conversation() {
+    let mut state = selected_chat();
+    let old_conversation = state.active_conversation().expect("原会话").id.clone();
+    assert_eq!(
+        state.active_conversation().expect("原会话").messages.len(),
+        1
+    );
+
+    let selection = CatalogSelection {
+        name: "Qwen3-4B".into(),
+        preset: None,
+        version: CatalogVersion {
+            name: "Qwen3-4B".into(),
+            model: "Qwen/Qwen3-4B-GGUF".into(),
+            revision: "main".into(),
+            source: "hf-mirror".into(),
+            resource_url: "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF".into(),
+            variants: Vec::new(),
+            verified_variants: Vec::new(),
+        },
+    };
+    assert!(state
+        .begin_saved_restore(SavedModelPreference::from_selection(&selection))
+        .is_some());
+
+    assert_ne!(
+        state.active_conversation().expect("新会话").id,
+        old_conversation
+    );
+    assert!(state
+        .active_conversation()
+        .expect("新会话")
+        .messages
+        .is_empty());
+    assert!(state.select_conversation(&old_conversation));
+    assert_eq!(
+        state.active_conversation().expect("原会话").messages.len(),
+        1
     );
 }
 

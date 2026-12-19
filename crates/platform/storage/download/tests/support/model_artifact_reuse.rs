@@ -30,7 +30,7 @@ fn test_manager(
         start_lock: tokio::sync::Mutex::new(()),
         task_lock: Arc::new(tokio::sync::Mutex::new(())),
         cancellation: Default::default(),
-        monitor: None,
+        monitor: tokio::sync::Mutex::new(None),
     })
 }
 
@@ -38,7 +38,12 @@ fn test_manager(
 async fn persisted_progress_and_verified_file_are_reused_without_executor(
 ) -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
-    let directory = temp.path().canonicalize()?;
+    let model_root = temp.path().join("models");
+    tokio::fs::create_dir_all(&model_root).await?;
+    let previous = std::env::var_os("BURNCLOUD_MODEL_DATA_DIR");
+    let _restore = RestoreModelDataDirectory(previous);
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &model_root);
+    let directory = model_root.canonicalize()?;
     let database = burncloud_database::create_database_with_url(&burncloud_database::sqlite_url(
         &temp
             .path()

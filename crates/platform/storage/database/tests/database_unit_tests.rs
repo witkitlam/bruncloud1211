@@ -5,6 +5,8 @@
     reason = "Test-only file: the assertions and unwraps are the test."
 )]
 use burncloud_database::*;
+mod support;
+use support::create_test_database;
 
 #[tokio::test]
 async fn test_database_new() {
@@ -14,7 +16,7 @@ async fn test_database_new() {
     assert!(default_path_result.is_ok());
 
     // Test the constructor doesn't panic
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
     // Note: This might fail in some environments due to SQLite configuration,
     // but the path resolution and API structure are correct
     if let Ok(db) = db_result {
@@ -31,7 +33,7 @@ async fn test_create_default_database() {
     assert!(default_path_result.is_ok());
 
     // Test the function doesn't panic
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
     // Note: This might fail in some environments due to SQLite configuration,
     // but the path resolution and API structure are correct
     if let Ok(db) = db_result {
@@ -48,13 +50,11 @@ fn test_get_default_database_path() {
     println!("Default database path: {}", path.display());
     assert!(path.to_string_lossy().contains("data.db"));
 
-    // On Windows, should contain AppData\Local\BurnCloud
-    // On Linux, should contain .burncloud
-    if cfg!(target_os = "windows") {
-        assert!(path.to_string_lossy().contains("AppData\\Local\\BurnCloud"));
-    } else {
-        assert!(path.to_string_lossy().contains(".burncloud"));
-    }
+    assert!(path.to_string_lossy().contains("BurnCloud"));
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("data.db")
+    );
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn test_is_windows() {
 #[tokio::test]
 async fn test_api_consistency() {
     // Test that Database::new() creates an initialized database
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
     if let Ok(db) = db_result {
         // Should be initialized and have a connection (test via connection method)
         assert!(db.get_connection().is_ok());

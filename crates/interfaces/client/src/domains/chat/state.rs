@@ -276,12 +276,14 @@ pub(super) struct ChatState {
     history_revision: u64,
     models: Vec<ChatModel>,
     selection_id: u64,
+    saved_restore_target: Option<String>,
     status_loading: bool,
     status_error: Option<ChatError>,
     ready_models: Vec<PreparedModel>,
     preference_loading: bool,
     saved_preference: Option<SavedModelPreference>,
     manual_preparation_allowed: bool,
+    pending_local_restore: Option<PreparedModel>,
 }
 
 impl Default for ChatState {
@@ -312,12 +314,14 @@ impl Default for ChatState {
             history_revision: 0,
             models: Vec::new(),
             selection_id: 0,
+            saved_restore_target: None,
             status_loading: false,
             status_error: None,
             ready_models: Vec::new(),
             preference_loading: true,
             saved_preference: None,
             manual_preparation_allowed: false,
+            pending_local_restore: None,
         }
     }
 }
@@ -593,6 +597,11 @@ impl ChatState {
             })
     }
 
+    pub(super) fn active_conversation_has_busy_preparation(&self) -> bool {
+        self.active_conversation()
+            .is_some_and(|conversation| self.conversation_has_busy_preparation(&conversation.id))
+    }
+
     /// 会话本身没有生成、准备或待恢复消息时才允许删除。
     ///
     /// # Examples
@@ -638,6 +647,24 @@ impl ChatState {
                     .any(|model| model.id == model_id && model.variants.contains(&ready.variant))
         })
     }
+    pub(super) fn other_ready_route_ids(&self, target_model_id: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        for ready in &self.ready_models {
+            if ready.model.id != target_model_id {
+                if let Some(id) = &ready.route_model_id {
+                    if !ids.contains(id) {
+                        ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    pub(super) fn forget_ready_route(&mut self, route_model_id: &str) {
+        self.ready_models
+            .retain(|ready| ready.route_model_id.as_deref() != Some(route_model_id));
+    }
     /// 只暴露与当前已保存部署身份完全匹配、且带有真实路由 ID 的本机模型。
     pub(super) fn saved_ready_catalog_model(&self) -> Option<&PreparedModel> {
         let saved = self.saved_preference.as_ref()?;
@@ -679,6 +706,9 @@ impl ChatState {
     pub(super) fn status_loading(&self) -> bool {
         self.status_loading
     }
+    pub(super) fn can_switch_conversations(&self) -> bool {
+        !self.status_loading || self.saved_restore_target.is_some()
+    }
     pub(super) fn preference_loading(&self) -> bool {
         self.preference_loading
     }
@@ -693,10 +723,167 @@ impl ChatState {
     }
     pub(super) fn begin_saved_retry(&mut self) -> Option<(u64, SavedModelPreference)> {
         let preference = self.saved_preference.clone()?;
+        self.saved_restore_target = Some(preference.selection(Vec::new()).id());
         self.selection_id = self.selection_id.wrapping_add(1);
         self.status_loading = true;
         self.status_error = None;
         Some((self.selection_id, preference))
+    }
+
+    /// 查询的模型切换到其他会话时，只接受后台就绪结果，不启动重新部署。
+    #[allow(
+        clippy::too_many_lines,
+        reason = "恢复状态需要逐项校验身份、路由和本地工件，保持单一状态入口"
+    )]
+    pub(super) fn finish_background_restore(
+        &mut self,
+        id: u64,
+        result: Result<CatalogRestore, ChatError>,
+    ) {
+        let Some(saved) = self.saved_preference.clone() else {
+            return;
+        };
+        if id != self.selection_id || !self.status_loading {
+            return;
+        }
+        let target_id = saved.selection(Vec::new()).id();
+        if self.selected_model_id() == Some(target_id.as_str()) {
+            self.finish_saved_restore(id, result);
+            return;
+        }
+        self.status_loading = false;
+        self.saved_restore_target = None;
+        let restored = match result {
+            Ok(restored) => restored,
+            Err(error) => {
+                self.status_error = Some(error);
+                return;
+            }
+        };
+        if restored.selection.version.model != saved.model
+            || restored.selection.version.source != saved.source
+            || restored.selection.version.revision != saved.revision
+        {
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "后台恢复的模型身份与本机已保存身份不一致".into(),
+            });
+            return;
+        }
+        let model = chat_model_from_selection(&restored.selection);
+        self.upsert_model(model.clone());
+        let (route_model_id, actual_sha256, local_path) = match restored.deployment {
+            DeploymentRestore::Ready {
+                route_model_id,
+                actual_sha256,
+                local_path,
+            } => (route_model_id, actual_sha256, local_path),
+            DeploymentRestore::Hold(reason) => {
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Status,
+                    reason,
+                });
+                return;
+            }
+            DeploymentRestore::Cancelled => {
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::Cancelled,
+                    operation: Operation::Status,
+                    reason: "上次准备已取消；切回该会话后可重新准备模型。".into(),
+                });
+                return;
+            }
+            DeploymentRestore::NotTracked => {
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Status,
+                    reason: "该模型没有可复用的成功部署记录。".into(),
+                });
+                return;
+            }
+            DeploymentRestore::RetryRequired => {
+                self.status_error = Some(ChatError {
+                    kind: ErrorKind::ExecutionFailed,
+                    operation: Operation::Status,
+                    reason: "上次部署未能恢复；切回该会话后可检查并重试。".into(),
+                });
+                return;
+            }
+            DeploymentRestore::LocalStart {
+                actual_sha256,
+                local_path,
+            } => {
+                let Some(variant) = model
+                    .variants
+                    .iter()
+                    .find(|variant| {
+                        saved.matches_variant(variant)
+                            && actual_sha256.eq_ignore_ascii_case(&variant.expected_sha256)
+                    })
+                    .cloned()
+                else {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "后台恢复的本地工件与保存版本不一致".into(),
+                    });
+                    return;
+                };
+                let prepared = PreparedModel {
+                    model,
+                    variant,
+                    actual_sha256,
+                    local_path,
+                    route_model_id: None,
+                };
+                if !prepared.is_valid() {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "后台恢复的本地工件凭据无效".into(),
+                    });
+                    return;
+                }
+                self.pending_local_restore = Some(prepared);
+                self.status_error = None;
+                return;
+            }
+        };
+        let Some(variant) = model
+            .variants
+            .iter()
+            .find(|variant| {
+                saved.matches_variant(variant)
+                    && actual_sha256.eq_ignore_ascii_case(&variant.expected_sha256)
+            })
+            .cloned()
+        else {
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "后台恢复的模型文件与本机保存版本不一致".into(),
+            });
+            return;
+        };
+        let ready = PreparedModel {
+            model,
+            variant,
+            actual_sha256,
+            local_path,
+            route_model_id: Some(route_model_id),
+        };
+        if ready.is_valid() {
+            self.record_ready(ready);
+            self.status_error = None;
+        } else {
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "后台恢复返回了无效的本地模型凭据".into(),
+            });
+        }
     }
     pub(super) fn start_saved_preparation_manually(&mut self) -> Option<u64> {
         if !self.manual_preparation_allowed || self.is_busy() {
@@ -725,10 +912,13 @@ impl ChatState {
         }
         let selection = preference.selection(Vec::new());
         let model = chat_model_from_selection(&selection);
+        self.preserve_current_conversation_when_switching(&model.id);
+        self.saved_restore_target = Some(model.id().to_string());
         self.upsert_model(model.clone());
         self.saved_preference = Some(preference);
         self.manual_preparation_allowed = false;
-        if !self.set_model(model.id()) {
+        self.pending_local_restore = None;
+        if !self.select_model(model.id(), false) {
             self.saved_preference = None;
             return None;
         }
@@ -751,6 +941,13 @@ impl ChatState {
         if id != self.selection_id || !self.status_loading {
             return None;
         }
+        let restore_target = self.saved_restore_target.clone();
+        let background = self.selected_model_id() != restore_target.as_deref();
+        if background {
+            self.finish_background_restore(id, result);
+            return None;
+        }
+        self.saved_restore_target = None;
         self.status_loading = false;
         self.manual_preparation_allowed = false;
         let restored = match result {
@@ -774,7 +971,14 @@ impl ChatState {
         }
         let model = chat_model_from_selection(&restored.selection);
         self.upsert_model(model.clone());
-        if !self.set_model(model.id()) {
+        // 恢复只更新目标模型的就绪凭据，不把后来切换的会话改回原模型。
+        let needs_preparation = matches!(
+            restored.deployment,
+            DeploymentRestore::RetryRequired
+                | DeploymentRestore::Cancelled
+                | DeploymentRestore::NotTracked
+        );
+        if needs_preparation && !self.select_model(model.id(), true) {
             self.status_error = Some(ChatError {
                 kind: ErrorKind::InvalidResult,
                 operation: Operation::Status,
@@ -820,16 +1024,46 @@ impl ChatState {
                     });
                     return None;
                 }
-                if let Some(preparation) = self.preparation_mut() {
-                    preparation.variant_id = Some(variant.id.clone());
-                    preparation.actual_digest = Some(actual_sha256);
-                    preparation.local_path = Some(local_path);
-                    preparation.route_status = Some("routable".into());
-                    preparation.stage = PreparationStage::Ready;
-                    preparation.error = None;
-                    preparation.collapsed = false;
-                }
                 self.record_ready(prepared);
+                self.status_error = None;
+                None
+            }
+            DeploymentRestore::LocalStart {
+                actual_sha256,
+                local_path,
+            } => {
+                let Some(variant) = model
+                    .variants
+                    .iter()
+                    .find(|variant| {
+                        saved.matches_variant(variant)
+                            && actual_sha256.eq_ignore_ascii_case(&variant.expected_sha256)
+                    })
+                    .cloned()
+                else {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "本地工件与本机保存版本不一致".into(),
+                    });
+                    return None;
+                };
+                let prepared = PreparedModel {
+                    model,
+                    variant,
+                    actual_sha256,
+                    local_path,
+                    route_model_id: None,
+                };
+                if !prepared.is_valid() {
+                    self.status_error = Some(ChatError {
+                        kind: ErrorKind::InvalidResult,
+                        operation: Operation::Status,
+                        reason: "本地工件凭据无效".into(),
+                    });
+                    return None;
+                }
+                self.pending_local_restore = Some(prepared);
                 self.status_error = None;
                 None
             }
@@ -882,6 +1116,50 @@ impl ChatState {
                 None
             }
         }
+    }
+
+    /// 取出一次性本地模型启动请求；不重复下载或创建部署任务。
+    pub(super) fn take_pending_local_restore(&mut self) -> Option<PreparedModel> {
+        self.pending_local_restore.take()
+    }
+
+    /// 消费本地模型启动结果，只有真实 Router 模型标识和完整工件凭据都有效时才可聊天。
+    pub(super) fn finish_local_restore(
+        &mut self,
+        expected: PreparedModel,
+        result: Result<PreparedModel, ChatError>,
+    ) {
+        let restored = match result {
+            Ok(restored) => restored,
+            Err(error) => {
+                self.manual_preparation_allowed = true;
+                self.status_error = Some(error);
+                return;
+            }
+        };
+        if restored.model != expected.model
+            || restored.variant != expected.variant
+            || !restored
+                .actual_sha256
+                .eq_ignore_ascii_case(&expected.actual_sha256)
+            || restored.local_path != expected.local_path
+            || restored
+                .route_model_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            || !restored.is_valid()
+        {
+            self.manual_preparation_allowed = true;
+            self.status_error = Some(ChatError {
+                kind: ErrorKind::InvalidResult,
+                operation: Operation::Status,
+                reason: "本地模型启动结果与已校验工件不一致".into(),
+            });
+            return;
+        }
+        self.record_ready(restored);
+        self.manual_preparation_allowed = false;
+        self.status_error = None;
     }
 
     /// 本机写入“一次性恢复”保护失败时，停止自动任务并开放明确的用户操作。
@@ -937,9 +1215,10 @@ impl ChatState {
     }
     /// 每次用户选择都查询本客户端状态，不使用模型市场的在线标志。
     pub(super) fn begin_selection(&mut self, model_id: &str) -> Option<u64> {
-        if !self.set_model(model_id) {
+        if self.is_busy() || !self.select_model(model_id, true) {
             return None;
         }
+        self.saved_restore_target = None;
         self.selection_id = self.selection_id.wrapping_add(1);
         self.status_loading = true;
         self.status_error = None;
@@ -997,6 +1276,27 @@ impl ChatState {
     }
 
     pub(super) fn set_model(&mut self, model_id: &str) -> bool {
+        self.select_model(model_id, true)
+    }
+
+    fn preserve_current_conversation_when_switching(&mut self, model_id: &str) {
+        let has_other_model_messages = self.active_conversation().is_some_and(|conversation| {
+            conversation
+                .model_id
+                .as_deref()
+                .is_some_and(|current| current != model_id)
+                && conversation.messages.iter().any(|message| {
+                    message.preparation.is_some()
+                        || matches!(message.role, MessageRole::User | MessageRole::Assistant)
+                })
+        });
+        if has_other_model_messages {
+            self.create_conversation(None);
+        }
+    }
+
+    // 仅首次准备需要在会话插入流程卡，本地恢复通过输入框上方的状态提示反馈。
+    fn select_model(&mut self, model_id: &str, create_preparation: bool) -> bool {
         if self.is_busy() {
             return false;
         }
@@ -1017,7 +1317,7 @@ impl ChatState {
             conversation.model_id.as_deref() != Some(model.id())
                 || ((model_changed || artifact_changed) && conversation.model_identity.is_some())
         });
-        if !model_changed && !artifact_changed {
+        if create_preparation && !model_changed && !artifact_changed {
             if let Some(current) = self
                 .preparation_mut()
                 .filter(|current| current.model == model)
@@ -1043,7 +1343,10 @@ impl ChatState {
                 conversation.model_identity = None;
             }
         }
-        if !self.is_model_ready(model.id()) && !self.model_preparation_busy(model.id()) {
+        if create_preparation
+            && !self.is_model_ready(model.id())
+            && !self.model_preparation_busy(model.id())
+        {
             self.preparation_id = self.preparation_id.wrapping_add(1);
             let preparation = Preparation {
                 run_id: self.preparation_id,
@@ -1100,10 +1403,10 @@ impl ChatState {
         let has_verified_variant = !selection.version.verified_variants.is_empty();
         if self.is_active_conversation_generating()
             || self.any_preparation_busy()
-            || self.status_loading
             || selection.name.trim().is_empty()
             || selection.version.validate().is_err()
             || (!has_verified_variant
+                && variants.is_empty()
                 && !matches!(
                     status,
                     VersionStatus::Downloadable | VersionStatus::Available
@@ -1116,6 +1419,7 @@ impl ChatState {
         selection.version.variants = variants;
         let model = chat_model_from_selection(&selection);
         let id = model.id.clone();
+        self.preserve_current_conversation_when_switching(&id);
         self.upsert_model(model);
         self.saved_preference = Some(preference);
         self.manual_preparation_allowed = false;
@@ -1147,24 +1451,26 @@ impl ChatState {
     }
 
     pub(super) fn new_conversation(&mut self) {
-        if self.status_loading {
+        if !self.can_switch_conversations() {
             return;
         }
         self.create_conversation(self.selected_model_id.clone());
         self.draft.clear();
         self.generation_status = None;
         self.generation_notice = None;
-        self.status_loading = false;
+        self.close_menus();
+        if self.status_loading {
+            return;
+        }
         self.status_error = None;
         self.selection_id = self.selection_id.wrapping_add(1);
-        self.close_menus();
         if let Some(model) = self.selected_model() {
             self.set_model(model.id());
         }
     }
 
     pub(super) fn select_conversation(&mut self, id: &str) -> bool {
-        if self.status_loading {
+        if !self.can_switch_conversations() {
             return false;
         }
         let Some(conversation) = self
@@ -1255,9 +1561,11 @@ impl ChatState {
     }
 
     pub(super) fn can_send(&self) -> bool {
-        !self.is_preparation_busy()
-            && !self.status_loading
-            && self.status_error.is_none()
+        let selected_ready = self
+            .selected_model_id()
+            .is_some_and(|model_id| self.is_model_ready(model_id));
+        !self.active_conversation_has_busy_preparation()
+            && (selected_ready || (!self.status_loading && self.status_error.is_none()))
             && self.selected_model().is_none_or(|model| {
                 self.is_model_ready(model.id())
                     || (model.catalog_selection.is_none() && !self.any_preparation_busy())
@@ -2523,6 +2831,7 @@ impl ChatState {
                         return false;
                     }
                     assistant.streaming = false;
+                    assistant.thinking_open = false;
                     assistant.error = Some(error.clone());
                     self.finish_generation(plan);
                     if self.is_active_conversation(&plan.conversation_id) {
@@ -2593,6 +2902,8 @@ impl ChatState {
             return false;
         }
         message.streaming = false;
+        // 回复完成后默认收起思考内容，避免长推理过程遮住真正答案。
+        message.thinking_open = false;
         match result {
             Ok(metrics) => message.metrics = metrics,
             Err(error) => message.error = Some(error),
@@ -2636,6 +2947,7 @@ impl ChatState {
             {
                 if message.role == MessageRole::Assistant {
                     message.streaming = false;
+                    message.thinking_open = false;
                     message.error = Some(ChatError {
                         kind: ErrorKind::Cancelled,
                         operation: Operation::Generate,

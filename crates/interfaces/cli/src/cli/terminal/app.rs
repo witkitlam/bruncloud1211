@@ -196,7 +196,6 @@ pub(crate) async fn run_gui(_data_dir: Option<PathBuf>) -> Result<()> {
 
 pub(crate) async fn stop_service(data_dir: Option<PathBuf>) -> Result<()> {
     let profile = Profile::new(data_dir)?;
-    let _lock = service::startup_lock(&profile).await?;
     service::stop(&profile).await
 }
 
@@ -277,7 +276,14 @@ fn configure_local_service(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
-fn load_or_create_terminal_api_key(profile: &Profile) -> Result<String> {
+pub(super) fn configure_local_runtime_auth() -> Result<()> {
+    let profile = Profile::new(None)?;
+    let api_key = load_or_create_terminal_api_key(&profile)?;
+    std::env::set_var("BURNCLOUD_TERMINAL_API_KEY", api_key);
+    Ok(())
+}
+
+pub(super) fn load_or_create_terminal_api_key(profile: &Profile) -> Result<String> {
     use std::fs::OpenOptions;
     use std::io::Read;
 

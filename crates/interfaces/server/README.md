@@ -13,6 +13,7 @@
 | `AppState` | Server 运行时状态:db, monitor, force_sync_tx |
 | `create_app()` | 构建 Axum Router(合并 API + LiveView + Data Plane) |
 | `start_server()` | 启动 HTTP 服务器入口 |
+| `start_desktop_server()` | 启动桌面客户端的本机服务；窗口完全退出后，停止本机部署模型并关闭共享下载器 |
 
 ## 依赖
 

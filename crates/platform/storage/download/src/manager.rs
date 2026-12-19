@@ -136,7 +136,7 @@ pub struct DownloadManager {
     pub(super) start_lock: Mutex<()>,
     pub(super) task_lock: Arc<Mutex<()>>,
     pub(super) cancellation: CancellationToken,
-    pub(super) monitor: Option<JoinHandle<()>>,
+    pub(super) monitor: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// 保存单个稳定任务 ID 在当前管理器生命周期中的运行状态。
@@ -186,8 +186,10 @@ impl TaskRuntimeState {
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        if let Some(monitor) = self.monitor.take() {
-            monitor.abort();
+        if let Ok(mut monitor) = self.monitor.try_lock() {
+            if let Some(monitor) = monitor.take() {
+                monitor.abort();
+            }
         }
         self.executor.terminate_now();
         if let Ok(states) = self.task_states.try_lock() {

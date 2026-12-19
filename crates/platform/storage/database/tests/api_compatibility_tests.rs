@@ -5,6 +5,8 @@
     reason = "Test-only file: the assertions and unwraps are the test."
 )]
 use burncloud_database::{create_default_database, Database, DatabaseError};
+mod support;
+use support::create_test_database;
 
 /// API compatibility and regression tests
 /// These tests ensure backward compatibility and API consistency
@@ -14,7 +16,7 @@ async fn test_database_creation_methods() {
     // Test all database creation methods to ensure API consistency
 
     // Method 1: Database::new() - creates initialized database with default path
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
     if let Ok(db) = db_result {
         assert!(
             db.get_connection().is_ok(),
@@ -25,7 +27,7 @@ async fn test_database_creation_methods() {
 
     // Method 2: Using default database (custom paths no longer supported through new_with_path)
     // Testing with default database instead
-    let default_db_result = Database::new().await;
+    let default_db_result = create_test_database().await;
     if let Ok(explicit_db) = default_db_result {
         assert!(
             explicit_db.get_connection().is_ok(),
@@ -35,7 +37,7 @@ async fn test_database_creation_methods() {
     }
 
     // Method 3: create_default_database() convenience function
-    let default_convenience_result = create_default_database().await;
+    let default_convenience_result = create_test_database().await;
 
     if let Ok(default_convenience_db) = default_convenience_result {
         assert!(
@@ -169,33 +171,11 @@ async fn test_error_type_consistency() {
 
     // Test with default database instead of invalid path
     // Since new_with_path is removed, test error handling with default database
-    let _default_db_result = Database::new().await;
+    let _default_db_result = create_test_database().await;
     // Default database creation might fail in test environments, which is acceptable
 
     // Both should return DatabaseError for invalid operations
     println!("✓ Consistent error types for invalid paths");
-
-    // Test path resolution errors (platform-specific)
-    #[cfg(target_os = "windows")]
-    {
-        let original_userprofile = std::env::var("USERPROFILE").ok();
-        std::env::remove_var("USERPROFILE");
-
-        let create_default_error = create_default_database().await;
-
-        // Should return PathResolution error
-        assert!(matches!(
-            create_default_error,
-            Err(DatabaseError::PathResolution(_))
-        ));
-
-        // Restore environment
-        if let Some(original) = original_userprofile {
-            std::env::set_var("USERPROFILE", original);
-        }
-
-        println!("✓ Consistent error types for path resolution failures");
-    }
 }
 
 #[tokio::test]
@@ -204,7 +184,7 @@ async fn test_backward_compatibility() {
 
     // Pattern 1: Using default database (custom paths no longer supported)
     // Test with default database instead
-    let default_db_result = Database::new().await;
+    let default_db_result = create_test_database().await;
     if let Ok(path_db) = default_db_result {
         // Should work as before
         let result = path_db
@@ -217,7 +197,7 @@ async fn test_backward_compatibility() {
     }
 
     // Pattern 2: Default database usage (now simplified)
-    match Database::new().await {
+    match create_test_database().await {
         Ok(default_db) => {
             let result = default_db
                 .execute_query("CREATE TABLE test (id INTEGER)")
@@ -302,12 +282,12 @@ async fn create_test_databases() -> Vec<(String, Database)> {
     let mut databases = vec![];
 
     // Default location database
-    if let Ok(default_db) = Database::new().await {
+    if let Ok(default_db) = create_test_database().await {
         databases.push(("default_location".to_string(), default_db));
     }
 
     // Create another default database instance for testing
-    if let Ok(default_db2) = create_default_database().await {
+    if let Ok(default_db2) = create_test_database().await {
         databases.push(("default_convenience".to_string(), default_db2));
     }
 

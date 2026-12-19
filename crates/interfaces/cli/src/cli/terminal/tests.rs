@@ -40,6 +40,27 @@ fn history_context_has_a_byte_limit_and_keeps_complete_recent_pairs() {
     );
 }
 
+#[test]
+fn runtime_api_key_is_persisted_with_private_permissions_and_reused() {
+    let directory = tempfile::tempdir().unwrap();
+    let profile = Profile::new(Some(directory.path().join("profile"))).unwrap();
+
+    let key = super::app::load_or_create_terminal_api_key(&profile).unwrap();
+    let reused = super::app::load_or_create_terminal_api_key(&profile).unwrap();
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(key == reused);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = profile.root.join("runtime-api-key");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
 #[tokio::test]
 async fn conversation_streams_a_real_http_response() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

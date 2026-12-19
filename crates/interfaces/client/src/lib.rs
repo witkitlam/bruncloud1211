@@ -13,6 +13,10 @@ pub mod i18n;
 pub mod platform;
 pub mod shared;
 
+#[cfg(all(test, feature = "desktop"))]
+#[path = "desktop_shutdown_tests.rs"]
+mod desktop_shutdown_tests;
+
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 #[path = "desktop_chrome.rs"]
 mod desktop_chrome;
@@ -98,6 +102,19 @@ pub fn liveview_router(_db: Arc<Database>) -> Router {
 /// Start the native desktop client.
 #[cfg(feature = "desktop")]
 pub fn launch_gui_with_tray() {
+    launch_gui_with_tray_on_exit(|| {});
+}
+
+/// Start the desktop client and run cleanup when the event loop exits.
+///
+/// # Examples
+/// ```no_run
+/// burncloud_client::launch_gui_with_tray_on_exit(|| println!("BurnCloud closed"));
+/// ```
+///
+/// The callback is not called when a window is merely hidden.
+#[cfg(feature = "desktop")]
+pub fn launch_gui_with_tray_on_exit(on_exit: impl FnOnce() + 'static) {
     use dioxus::desktop::{Config, LogicalPosition, LogicalSize, WindowBuilder};
 
     let window = WindowBuilder::new()
@@ -110,7 +127,10 @@ pub fn launch_gui_with_tray() {
     #[cfg(target_os = "windows")]
     let window = window.with_decorations(false);
 
-    let config = Config::new().with_window(window);
+    let mut on_exit = Some(on_exit);
+    let config = Config::new()
+        .with_window(window)
+        .with_custom_event_handler(move |event, _| run_exit_callback(event, &mut on_exit));
     #[cfg(target_os = "windows")]
     let config = config
         .with_on_window(|window, _| window.set_decorations(false))
@@ -118,6 +138,18 @@ pub fn launch_gui_with_tray() {
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
         .launch(AppWithDesktop);
+}
+
+#[cfg(feature = "desktop")]
+fn run_exit_callback<T, F: FnOnce()>(
+    event: &dioxus::desktop::tao::event::Event<'_, T>,
+    on_exit: &mut Option<F>,
+) {
+    if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
+        if let Some(callback) = on_exit.take() {
+            callback();
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]

@@ -69,6 +69,41 @@ fn ownership(session: Uuid) -> DeploymentOwnership {
 }
 
 #[tokio::test]
+async fn restorable_task_requires_the_latest_matching_success() {
+    let (_file, db) = database().await;
+    let store = DeploymentStore::new(db.clone());
+    let request = command();
+    let (first, _) = store
+        .insert_or_join(crate::api::LOCAL_OWNER_ID, Uuid::new_v4(), &request)
+        .await
+        .unwrap();
+    assert!(store.restorable_task_id(&request).await.unwrap().is_none());
+    store
+        .compare_update(&first, &succeeded_task(first.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store.restorable_task_id(&request).await.unwrap(),
+        Some(first.task_id.to_string())
+    );
+    let mut changed = request.clone();
+    changed.checksum = format!("sha256:{}", "b".repeat(64));
+    assert!(store.restorable_task_id(&changed).await.unwrap().is_none());
+    for (status, cancel) in [("succeeded", 1_i32), ("failed", 0), ("cancelled", 0)] {
+        burncloud_database::sqlx::query(
+            "UPDATE sys_model_deployments SET status = ?, cancel_requested = ?",
+        )
+        .bind(status)
+        .bind(cancel)
+        .execute(db.get_connection().unwrap().pool())
+        .await
+        .unwrap();
+        assert!(store.restorable_task_id(&request).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn concurrent_insert_or_join_returns_the_unique_active_winner() {
     let (_file, database) = database().await;
     let store = DeploymentStore::new(database.clone());

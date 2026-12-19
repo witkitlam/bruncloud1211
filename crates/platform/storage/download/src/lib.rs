@@ -11,8 +11,8 @@ mod operations;
 mod utils;
 
 pub use catalog::{
-    catalog_downloads, existing_download_file, find_verified_task, recover_existing_task,
-    CatalogDownload,
+    catalog_downloads, catalog_downloads_local, existing_download_file, find_verified_task,
+    recover_existing_task, CatalogDownload,
 };
 pub use error::DownloadError;
 pub use manager::{DownloadManager, DownloadTaskHandle, DownloadTaskSnapshot, DownloadTaskStatus};

@@ -622,6 +622,50 @@ async fn search_publishes_snapshots_and_only_reports_empty_final_results() {
 }
 
 #[tokio::test]
+async fn picker_search_keeps_the_installed_preset_ahead_of_same_named_remote_result() {
+    let mut presets = preset_catalog();
+    let mut installed = item(true, "hf-mirror");
+    installed["id"] = json!("qwen3-4b");
+    installed["name"] = json!("qwen3-4B");
+    installed["model"] = json!("Qwen/Qwen3-4B-GGUF");
+    presets[0] = installed;
+
+    let mut remote = item(false, "modelscope");
+    remote["id"] = json!("qwen3-4b");
+    remote["name"] = json!("千问3-4B");
+    remote["model"] = json!("Qwen/Qwen3-4B");
+    let result = json!({"done":true,"type":"models","items":[remote]}).to_string();
+    let service = server(
+        vec![
+            (200, serde_json::to_string(&presets).expect("预置目录")),
+            (200, format!("{result}\n")),
+        ],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+
+    let mut pages = Vec::new();
+    service
+        .client
+        .picker_models("qwen3-4b", |page| pages.push(page))
+        .await
+        .expect("选择器搜索");
+
+    assert!(pages.last().is_some_and(|page| page.done));
+    let found = &pages.last().expect("最终搜索结果").items;
+    assert_eq!(found.len(), 2);
+    assert!(found[0].preset);
+    assert_eq!(found[0].model, "Qwen/Qwen3-4B-GGUF");
+    assert_eq!(found[0].source, "hf-mirror");
+    assert!(!found[1].preset);
+    assert_eq!(found[1].model, "Qwen/Qwen3-4B");
+    let requests = service.requests.lock().expect("请求记录");
+    assert!(requests[0].starts_with("GET /api/models/presets"));
+    assert!(requests[1].starts_with("GET /api/models/search?q=qwen3-4b"));
+}
+
+#[tokio::test]
 async fn one_status_request_resolves_each_selection_and_accepts_four_states() {
     for preset in [true, false] {
         let source = if preset { "modelscope" } else { "hf-mirror" };
@@ -1297,6 +1341,57 @@ fn not_downloaded_restore_status() -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn installed_variant_reuses_the_exact_saved_deployment_in_picker() {
+    let mut local = downloaded_restore_status();
+    local["variants"][0]["deployment_task_id"] = json!(RESTORE_TASK_ID);
+    let service = json_server(vec![local]).await;
+    let model: CatalogModel = serde_json::from_value(item(false, "hf-mirror")).expect("目录项");
+    let inspection = service
+        .client
+        .inspect_picker(&model)
+        .await
+        .expect("本地目录");
+    assert!(service.requests.lock().expect("请求记录")[0].contains("local_only=true"));
+    let selection = CatalogSelection {
+        name: model.name,
+        preset: None,
+        version: inspection.version,
+    };
+    let saved = selection
+        .installed_preferences()
+        .into_iter()
+        .next()
+        .expect("已安装模型");
+    assert_eq!(saved.deployment_task_id.as_deref(), Some(RESTORE_TASK_ID));
+    assert!(saved.matches_variant(&selection.version.variants[0]));
+}
+
+#[tokio::test]
+async fn installed_variant_without_a_deployment_task_is_still_available_in_picker() {
+    let service = json_server(vec![downloaded_restore_status()]).await;
+    let model: CatalogModel = serde_json::from_value(item(false, "hf-mirror")).expect("目录项");
+    let inspection = service
+        .client
+        .inspect_picker(&model)
+        .await
+        .expect("本地目录");
+    let selection = CatalogSelection {
+        name: model.name,
+        preset: None,
+        version: inspection.version,
+    };
+    let saved = selection
+        .installed_preferences()
+        .into_iter()
+        .next()
+        .expect("没有旧部署任务也应识别为已安装");
+    assert_eq!(saved.deployment_task_id, None);
+    assert!(saved.matches_variant(&selection.version.variants[0]));
+    assert_eq!(service.requests.lock().expect("请求记录").len(), 1);
+    assert!(service.requests.lock().expect("请求记录")[0].contains("local_only=true"));
+}
+
+#[tokio::test]
 async fn restored_ready_artifact_reuses_its_task_without_posting_another_deployment() {
     let service = json_server(vec![
         downloaded_restore_status(),
@@ -1370,12 +1465,48 @@ async fn cold_start_restores_the_verified_local_model_without_new_deployment() {
     );
     let calls = service.requests.lock().expect("恢复请求");
     assert_eq!(calls.len(), 3);
+    assert!(
+        calls[0].contains("local_only=true"),
+        "冷启动不得等待远程目录"
+    );
     assert!(calls[2].starts_with(&format!(
         "POST /api/node/models/deployments/{RESTORE_TASK_ID}/restore HTTP/1.1"
     )));
     assert!(calls
         .iter()
         .all(|request| !request.starts_with("POST /api/node/models/deployments HTTP/1.1")));
+}
+
+#[tokio::test]
+async fn switching_models_stops_only_the_previous_verified_runtime() {
+    let service = json_server(vec![json!({"model_id":"previous-model","stopped":true})]).await;
+
+    service
+        .client
+        .stop_local_model("previous-model")
+        .await
+        .expect("切换前释放旧模型");
+
+    let calls = service.requests.lock().expect("停止请求");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].starts_with("POST /console/api/node/deployments/previous-model/stop HTTP/1.1"));
+}
+
+#[tokio::test]
+async fn stopping_a_local_model_does_not_follow_redirects() {
+    let service = server(
+        vec![(302, "{}".into())],
+        Duration::ZERO,
+        Duration::from_secs(2),
+    )
+    .await;
+    let error = service
+        .client
+        .stop_local_model("previous-model")
+        .await
+        .expect_err("重定向不能当作停止成功");
+    assert!(error.reason.contains("HTTP 302"));
+    assert_eq!(service.requests.lock().expect("请求锁").len(), 1);
 }
 
 #[tokio::test]
@@ -1596,7 +1727,10 @@ async fn confirmed_failed_or_missing_task_is_marked_for_one_recovery_attempt() {
             .await
             .expect("缺失任务可安全标记")
             .deployment,
-        DeploymentRestore::RetryRequired
+        DeploymentRestore::LocalStart {
+            actual_sha256: RESTORE_DIGEST.into(),
+            local_path: "/node/models/Qwen3-8B.gguf".into(),
+        }
     );
 
     let orphaned_preference = server(
@@ -1617,6 +1751,28 @@ async fn confirmed_failed_or_missing_task_is_marked_for_one_recovery_attempt() {
             .deployment,
         DeploymentRestore::RetryRequired
     );
+}
+
+#[tokio::test]
+async fn insufficient_memory_failure_is_not_automatically_redeployed() {
+    let mut failed = restore_task("failed", false, None, None, false);
+    failed["data"]["error"] = json!({
+        "code": "insufficient_available_memory",
+        "message": "当前可用内存不足以安全启动一个模型槽位"
+    });
+    let service = json_server(vec![downloaded_restore_status(), failed]).await;
+
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(Some(RESTORE_TASK_ID)))
+        .await
+        .expect("内存不足应返回可操作的恢复状态");
+
+    assert!(matches!(
+        restored.deployment,
+        DeploymentRestore::Hold(reason)
+            if reason.contains("内存不足") && reason.contains("不会自动重新部署")
+    ));
 }
 
 #[tokio::test]
@@ -1701,8 +1857,38 @@ async fn a_saved_selection_without_a_deployment_task_requests_one_recovery() {
         .restore_catalog_model(&restore_preference(None))
         .await
         .expect("无任务 ID 可恢复所选版本");
-    assert_eq!(restored.deployment, DeploymentRestore::RetryRequired);
+    assert_eq!(
+        restored.deployment,
+        DeploymentRestore::LocalStart {
+            actual_sha256: RESTORE_DIGEST.into(),
+            local_path: "/node/models/Qwen3-8B.gguf".into(),
+        }
+    );
     assert_eq!(service.requests.lock().expect("恢复请求").len(), 1);
+}
+
+#[tokio::test]
+async fn saved_local_variant_without_a_deployment_task_uses_local_identity_first() {
+    let service = json_server(vec![downloaded_restore_status()]).await;
+    let restored = service
+        .client
+        .restore_catalog_model(&restore_preference(None))
+        .await
+        .expect("本地已校验模型应可直接恢复");
+
+    assert_eq!(
+        restored.deployment,
+        DeploymentRestore::LocalStart {
+            actual_sha256: RESTORE_DIGEST.into(),
+            local_path: "/node/models/Qwen3-8B.gguf".into(),
+        }
+    );
+    let requests = service.requests.lock().expect("恢复请求");
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].contains("local_only=true"),
+        "有保存的精确 Variant/SHA-256 时，应先查询本机已校验文件，不能依赖在线目录"
+    );
 }
 
 #[tokio::test]

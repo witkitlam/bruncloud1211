@@ -263,20 +263,23 @@ async fn presets_keep_spreadsheet_rows_links_and_hardware() {
         assert_eq!(bound.resource.model, model);
     }
     assert!(h.calls.lock().expect("请求锁").is_empty());
-    let response = routes(Arc::new(
-        burncloud_database::Database::new()
-            .await
-            .expect("测试数据库"),
-    ))
-    .expect("生产路由")
-    .oneshot(
-        Request::builder()
-            .uri("/api/models/presets")
-            .body(Body::empty())
-            .expect("请求"),
-    )
-    .await
-    .expect("路由");
+    let database_url = format!(
+        "sqlite:file:burncloud_model_selection_{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4()
+    );
+    let database = burncloud_database::create_database_with_url(&database_url)
+        .await
+        .expect("创建隔离测试数据库");
+    let response = routes(Arc::new(database))
+        .expect("生产路由")
+        .oneshot(
+            Request::builder()
+                .uri("/api/models/presets")
+                .body(Body::empty())
+                .expect("请求"),
+        )
+        .await
+        .expect("路由");
     assert_eq!(response.status(), StatusCode::OK);
 }
 
@@ -1152,7 +1155,20 @@ async fn unreachable_resource_is_not_downloadable() {
 async fn catalog_survives_restart_and_matches_current_remote_artifact() {
     let mut h = Harness::new().await;
     let dir = tempfile::tempdir().expect("临时目录");
-    let path = dir.path().join("model.gguf");
+    let models = dir.path().join("models");
+    tokio::fs::create_dir_all(&models).await.expect("模型目录");
+    struct RestoreModelDirectory(Option<std::ffi::OsString>);
+    impl Drop for RestoreModelDirectory {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+                None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+            }
+        }
+    }
+    let _restore = RestoreModelDirectory(std::env::var_os("BURNCLOUD_MODEL_DATA_DIR"));
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &models);
+    let path = models.join("model.gguf");
     tokio::fs::write(&path, b"abc").await.expect("工件");
     let file = dir.path().join("catalog.db");
     let url = burncloud_database::sqlite_url(
@@ -1192,6 +1208,13 @@ async fn catalog_survives_restart_and_matches_current_remote_artifact() {
     };
     h.router = app(config, h.state.client.clone(), Some(db.clone()));
     let query = "/api/models/status?model=org/repo&source=huggingface&revision=main";
+    let local = h.json(&format!("{query}&local_only=true")).await;
+    assert_eq!(local["variants"][0]["downloaded"], true);
+    assert!(local["variants"][0]["deployment_task_id"].is_null());
+    assert!(
+        h.calls.lock().expect("请求锁").is_empty(),
+        "恢复无需访问远程目录"
+    );
     for (update, expected) in [
         ("", "downloaded"),
         ("UPDATE sys_downloads SET status='downloading'", "downloading"),

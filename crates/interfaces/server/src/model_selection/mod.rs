@@ -7,7 +7,9 @@ use std::{sync::Arc, time::Duration};
 
 use crate::api::model_resolution::{discover_manifest_at, recorded_variant, ModelSource};
 use burncloud_database::Database;
-use burncloud_download::{catalog_downloads, CatalogDownload, DownloadTaskStatus};
+use burncloud_download::{
+    catalog_downloads, catalog_downloads_local, CatalogDownload, DownloadTaskStatus,
+};
 
 use axum::{
     body::Body,
@@ -251,6 +253,8 @@ async fn publish_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusQuery {
+    #[serde(default)]
+    local_only: bool,
     preset: Option<String>,
     model: Option<String>,
     source: Option<Source>,
@@ -269,6 +273,8 @@ enum ArtifactStatus {
 
 #[derive(Clone, Debug, Serialize)]
 struct StatusVariant {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deployment_task_id: Option<String>,
     id: String,
     quantization: String,
     runtime: String,
@@ -287,6 +293,7 @@ struct StatusVariant {
 impl StatusVariant {
     fn from_variant(variant: &Variant, file_size_bytes: u64) -> Self {
         Self {
+            deployment_task_id: None,
             id: variant.id.clone(),
             quantization: variant.quantization.clone(),
             runtime: variant.backend.clone(),
@@ -601,6 +608,46 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         );
     }
 
+    let records = match &state.database {
+        Some(database) => {
+            let result = if query.local_only {
+                catalog_downloads_local(
+                    database.clone(),
+                    &resource.model,
+                    resource.source.as_str(),
+                    &resource.revision,
+                )
+                .await
+            } else {
+                catalog_downloads(
+                    database.clone(),
+                    &resource.model,
+                    resource.source.as_str(),
+                    &resource.revision,
+                )
+                .await
+            };
+            match result {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::error!(%error, "读取本地模型目录失败");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({
+                            "code": "catalog_unavailable",
+                            "message": "本地模型目录暂时不可用"
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+    if query.local_only {
+        return local_status_response(&state, &resource, &url, identity_status, preset, &records)
+            .await;
+    }
     let remote_status = match sources::probe(&state.client, &state.config, url.clone()).await {
         Ok(200) => "downloadable",
         Ok(code) => {
@@ -611,30 +658,6 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
             tracing::warn!(%error, model = %resource.model, "模型资源页面探测失败");
             "developing"
         }
-    };
-    let records = match &state.database {
-        Some(database) => match catalog_downloads(
-            database.clone(),
-            &resource.model,
-            resource.source.as_str(),
-            &resource.revision,
-        )
-        .await
-        {
-            Ok(records) => records,
-            Err(error) => {
-                tracing::error!(%error, "读取本地模型目录失败");
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
-                        "code": "catalog_unavailable",
-                        "message": "本地模型目录暂时不可用"
-                    })),
-                )
-                    .into_response();
-            }
-        },
-        None => Vec::new(),
     };
     let catalog = match catalog_variants(&state, &resource, &records, preset).await {
         Ok(catalog) => catalog,
@@ -653,6 +676,67 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         }
     };
     status_response(&resource, &url, remote_status, identity_status, catalog)
+}
+
+async fn local_status_response(
+    state: &Arc<AppState>,
+    resource: &ModelResource,
+    url: &Url,
+    identity_status: Option<presets::IdentityStatus>,
+    preset: Option<&'static presets::Preset>,
+    records: &[CatalogDownload],
+) -> Response {
+    let (source, deployment_source) = match resource.source {
+        Source::ModelScope => (
+            ModelSource::ModelScope,
+            crate::model_deployment::ModelSource::ModelScope,
+        ),
+        Source::HfMirror => (
+            ModelSource::HfMirror,
+            crate::model_deployment::ModelSource::HfMirror,
+        ),
+        Source::HuggingFace => (
+            ModelSource::HuggingFace,
+            crate::model_deployment::ModelSource::HuggingFace,
+        ),
+    };
+    let Ok(mut variants) = local_fallback_variants(source, resource, records, preset) else {
+        return bad_request("已保存的模型身份无效");
+    };
+    if let Some(db) = &state.database {
+        let store = crate::model_deployment_store::DeploymentStore::new(db.clone());
+        for variant in &mut variants {
+            let command = crate::model_deployment::DeploymentCommand {
+                model: resource.model.clone(),
+                source: deployment_source,
+                revision: resource.revision.clone(),
+                variant_id: variant.id.clone(),
+                checksum: variant.expected_sha256.clone(),
+                backend: crate::model_deployment::RequestedBackend::Auto,
+            };
+            match store.restorable_task_id(&command).await {
+                Ok(id) => variant.deployment_task_id = id,
+                Err(error) => {
+                    tracing::warn!(code = %error.code, "本地部署记录查询失败");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+        }
+    }
+    status_response(
+        resource,
+        url,
+        "developing",
+        identity_status,
+        CatalogVariants {
+            variants,
+            downloadable: false,
+            unavailable_reason: Some(UnavailableReason {
+                code: "local_only",
+                message: "仅显示本机版本",
+            }),
+        },
+    )
 }
 
 #[cfg(test)]

@@ -8,17 +8,52 @@ use std::path::PathBuf;
 use super::existing_database_file;
 use tempfile::tempdir;
 
+struct RestoreModelDataDirectory(Option<std::ffi::OsString>);
+
+impl Drop for RestoreModelDataDirectory {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+            None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn returns_the_database_path_when_it_is_an_existing_file(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempdir()?;
-    let file_path = directory.path().join("model.gguf");
+    let models_root = directory.path().join("models");
+    tokio::fs::create_dir_all(&models_root).await?;
+    let previous = std::env::var_os("BURNCLOUD_MODEL_DATA_DIR");
+    let _restore = RestoreModelDataDirectory(previous);
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &models_root);
+    let file_path = models_root.join("model.gguf");
     tokio::fs::write(&file_path, b"model").await?;
     let database_path = file_path.to_string_lossy().into_owned();
 
     let result = existing_database_file(&database_path).await?;
 
     assert_eq!(result, Some(PathBuf::from(database_path)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_a_database_file_outside_the_models_root() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = tempdir()?;
+    let models_root = directory.path().join("models");
+    let outside = directory.path().join("other/model.gguf");
+    tokio::fs::create_dir_all(&models_root).await?;
+    tokio::fs::create_dir_all(outside.parent().expect("外部目录")).await?;
+    tokio::fs::write(&outside, b"model").await?;
+
+    let previous = std::env::var_os("BURNCLOUD_MODEL_DATA_DIR");
+    let _restore = RestoreModelDataDirectory(previous);
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &models_root);
+    let database_path = outside.to_string_lossy().into_owned();
+
+    assert_eq!(existing_database_file(&database_path).await?, None);
     Ok(())
 }
 

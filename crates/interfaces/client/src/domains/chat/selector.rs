@@ -12,8 +12,9 @@ use crate::shared::ui::{Icon, IconName};
 use dioxus::{core::Task, prelude::*};
 use std::collections::HashSet;
 
-const FEATURED_PRESET_IDS: [&str; 18] = [
+const FEATURED_PRESET_IDS: [&str; 19] = [
     "qwen3-8b",
+    "qwen3-4b",
     "deepseek-r1-distill-qwen-7b",
     "meta-llama-3.1-8b-instruct",
     "gemma-3-4b-it",
@@ -267,6 +268,19 @@ pub(super) fn CatalogPicker(
     let preview_version = snapshot.preview_version.clone();
     let busy = state.read().is_busy() || snapshot.confirmed;
     let confirm_ready = can_confirm_selection(&snapshot, busy);
+    let installed = snapshot
+        .preview
+        .as_ref()
+        .zip(preview_version.as_ref())
+        .map(|(model, version)| {
+            CatalogSelection {
+                name: model.name.clone(),
+                preset: model.preset.then(|| model.id.clone()),
+                version: version.clone(),
+            }
+            .installed_preferences()
+        })
+        .unwrap_or_default();
     let more_count = snapshot
         .models
         .len()
@@ -365,13 +379,25 @@ pub(super) fn CatalogPicker(
                                             onclick: move |_| confirm_selection(picker, state, on_confirm), "重试下载" }
                                     }
                                 } else if confirm_ready {
-                                    if downloaded {
-                                        span { class: "chat-row-status available", role: "status", "已验证本地工件" }
+                                    if !installed.is_empty() {
+                                        for saved in installed.iter().cloned() {
+                                            { let label = saved.variant_id.clone().unwrap_or_default(); rsx! {
+                                                button { class: "chat-row-text-button", r#type: "button", disabled: !confirm_ready,
+                                                    onclick: move |_| {
+                                                        if let Some(id) = state.with_mut(|value| value.begin_saved_restore(saved.clone())) {
+                                                            super::page::restore_selection(state, id, saved.clone());
+                                                            on_confirm.call(None);
+                                                        }
+                                                    }, "使用已安装版本 · {label}" }
+                                            } }
+                                        }
+                                        button { class: "chat-row-text-button", r#type: "button",
+                                            onclick: move |_| load_remote_status(picker, retry_client.clone(), retry.clone()), "其他版本" }
                                     } else {
-                                        span { class: "chat-row-status available", role: "status", "可下载" }
+                                        span { class: "chat-row-status available", role: "status", if downloaded { "已下载" } else { "可下载" } }
+                                        button { class: "chat-row-text-button", r#type: "button", aria_label: "选择并检查硬件兼容性", disabled: !confirm_ready,
+                                            onclick: move |_| confirm_selection(picker, state, on_confirm), "选择" }
                                     }
-                                    button { class: "chat-row-text-button", r#type: "button", aria_label: "选择并检查硬件兼容性", disabled: !confirm_ready,
-                                        onclick: move |_| confirm_selection(picker, state, on_confirm), "选择" }
                                 } else if let Some(reason) = unavailable_reason.as_ref() {
                                     span { class: "chat-row-status failed", role: "status", title: "{reason.code}", "{reason.message}" }
                                 } else if status == Some(VersionStatus::Preparing) {
@@ -471,7 +497,7 @@ fn load_list(mut picker: Signal<PickerState>, client: Result<CatalogClient, Chat
         let result = match client {
             Ok(client) => {
                 client
-                    .models(&query, |snapshot| {
+                    .picker_models(&query, |snapshot| {
                         let changed = picker.with_mut(|value| value.finish_list(id, Ok(snapshot)));
                         if let Some(model) = changed {
                             load_status(picker, status_client.clone(), model);
@@ -492,13 +518,31 @@ fn load_list(mut picker: Signal<PickerState>, client: Result<CatalogClient, Chat
 }
 
 fn load_status(
+    picker: Signal<PickerState>,
+    client: Result<CatalogClient, ChatError>,
+    model: CatalogModel,
+) {
+    request_status(picker, client, model, true);
+}
+
+fn load_remote_status(
+    picker: Signal<PickerState>,
+    client: Result<CatalogClient, ChatError>,
+    model: CatalogModel,
+) {
+    request_status(picker, client, model, false);
+}
+
+fn request_status(
     mut picker: Signal<PickerState>,
     client: Result<CatalogClient, ChatError>,
     model: CatalogModel,
+    prefer_local: bool,
 ) {
     let id = picker.with_mut(|value| value.begin_status(model.clone()));
     let task = spawn(async move {
         let result = match client {
+            Ok(client) if prefer_local => client.inspect_picker(&model).await,
             Ok(client) => client.inspect(&model).await,
             Err(error) => Err(error),
         };

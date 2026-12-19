@@ -101,8 +101,9 @@ fn downloadable_picker() -> PickerState {
 
 #[test]
 fn empty_query_shows_featured_presets_in_order_and_expands_the_unique_remainder() {
-    const EXPECTED: [&str; 18] = [
+    const EXPECTED: [&str; 19] = [
         "qwen3-8b",
+        "qwen3-4b",
         "deepseek-r1-distill-qwen-7b",
         "meta-llama-3.1-8b-instruct",
         "gemma-3-4b-it",
@@ -126,10 +127,10 @@ fn empty_query_shows_featured_presets_in_order_and_expands_the_unique_remainder(
         .rev()
         .map(|id| preset_model(id))
         .collect::<Vec<_>>();
-    models.extend((0..370).map(|index| preset_model(&format!("additional-{index}"))));
+    models.extend((0..369).map(|index| preset_model(&format!("additional-{index}"))));
 
     let featured = visible_models(&models, "", false);
-    assert_eq!(featured.len(), 18);
+    assert_eq!(featured.len(), 19);
     assert_eq!(
         featured
             .iter()
@@ -141,7 +142,7 @@ fn empty_query_shows_featured_presets_in_order_and_expands_the_unique_remainder(
     let expanded = visible_models(&models, "", true);
     assert_eq!(expanded.len(), 388);
     assert_eq!(
-        expanded[..18]
+        expanded[..19]
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
@@ -152,7 +153,7 @@ fn empty_query_shows_featured_presets_in_order_and_expands_the_unique_remainder(
         .map(|model| model.id.as_str())
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(unique.len(), 388);
-    assert_eq!(visible_models(&models, "", false).len(), 18);
+    assert_eq!(visible_models(&models, "", false).len(), 19);
 }
 
 #[test]
@@ -421,6 +422,7 @@ fn download_starts_detection_once_preserves_draft_and_stops_before_artifacts() {
     assert!(chat.start_preparation(run).is_none());
     assert!(!chat.is_model_ready(&selection().id()));
 }
+
 #[test]
 fn remote_available_without_credentials_never_enables_generation() {
     let mut chat = ChatState::default();

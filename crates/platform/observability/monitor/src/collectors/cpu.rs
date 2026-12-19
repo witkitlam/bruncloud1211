@@ -1,18 +1,18 @@
 use crate::types::{CpuInfo, MonitorError};
 use tokio::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::fs;
 
 /// CPU数据收集器
 pub struct CpuCollector {
     _last_update: Instant,
     update_interval: Duration,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     last_cpu_times: Option<CpuTimes>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[derive(Debug, Clone)]
 struct CpuTimes {
     idle: u64,
@@ -25,7 +25,7 @@ impl CpuCollector {
         Self {
             _last_update: Instant::now(),
             update_interval: Duration::from_millis(500),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "macos")))]
             last_cpu_times: None,
         }
     }
@@ -42,7 +42,11 @@ impl CpuCollector {
         {
             self.collect_windows().await
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            self.collect_macos().await
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             self.collect_unix().await
         }
@@ -158,7 +162,23 @@ impl CpuCollector {
         (frequency, brand)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    async fn collect_macos(&mut self) -> Result<CpuInfo, MonitorError> {
+        let mut system = sysinfo::System::new_all();
+        system.refresh_cpu_all();
+        let Some(cpu) = system.cpus().first() else {
+            return Err(MonitorError::NotAvailable);
+        };
+
+        Ok(CpuInfo {
+            usage_percent: system.global_cpu_usage().clamp(0.0, 100.0),
+            core_count: system.cpus().len(),
+            frequency: cpu.frequency(),
+            brand: cpu.brand().trim().to_owned(),
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     async fn collect_unix(&mut self) -> Result<CpuInfo, MonitorError> {
         let stat_content = fs::read_to_string("/proc/stat").map_err(|e| {
             MonitorError::CollectionFailed(format!("Failed to read /proc/stat: {}", e))

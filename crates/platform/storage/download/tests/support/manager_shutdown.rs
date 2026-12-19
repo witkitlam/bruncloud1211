@@ -52,7 +52,7 @@ async fn manager_with_child(directory: &Path, child: Child) -> TestResult<super:
         start_lock: tokio::sync::Mutex::new(()),
         task_lock: Arc::new(tokio::sync::Mutex::new(())),
         cancellation: Default::default(),
-        monitor: None,
+        monitor: tokio::sync::Mutex::new(None),
     })
 }
 
@@ -66,11 +66,89 @@ async fn public_shutdown_is_idempotent() -> TestResult<()> {
     let temp = tempfile::tempdir()?;
     let child =
         spawn_test_child("operations::manager_shutdown_tests::public_shutdown_is_idempotent")?;
-    let mut manager = manager_with_child(temp.path(), child).await?;
+    let manager = manager_with_child(temp.path(), child).await?;
+
+    assert!(manager.is_executor_running().await?);
+    let shared_manager = &manager;
+    shared_manager.shutdown().await?;
+    manager.shutdown().await?;
+    assert!(!manager.is_executor_running().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_shutdown_reaps_the_bundled_edl_executor() -> TestResult<()> {
+    let directory = tempfile::tempdir()?;
+    let url = burncloud_database::sqlite_url(
+        &directory
+            .path()
+            .join("shared-manager-shutdown.sqlite")
+            .to_string_lossy()
+            .replace('\\', "/"),
+        cfg!(windows),
+        true,
+    );
+    let database = Arc::new(burncloud_database::create_database_with_url(&url).await?);
+    let manager = Arc::new(super::DownloadManager::with_database(database).await?);
 
     assert!(manager.is_executor_running().await?);
     manager.shutdown().await?;
+    assert!(!manager.is_executor_running().await?);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_marks_active_downloads_cancelled_before_reaping_executor() -> TestResult<()> {
+    let temp = tempfile::tempdir()?;
+    let child = spawn_test_child(
+        "operations::manager_shutdown_tests::shutdown_marks_active_downloads_cancelled_before_reaping_executor",
+    )?;
+    if std::env::var_os(TEST_CHILD_ENV).is_some() {
+        std::future::pending::<()>().await;
+        return Ok(());
+    }
+
+    let manager = manager_with_child(temp.path(), child).await?;
+    let directory = temp.path().join("models");
+    std::fs::create_dir_all(&directory)?;
+    let task_id = manager
+        .db
+        .insert_task(
+            "https://example.invalid/active-model.gguf",
+            &directory.to_string_lossy(),
+            "active-model.gguf",
+        )
+        .await?;
+    manager
+        .db
+        .update_task_progress(task_id, "downloading", (100, 10, 1))
+        .await?;
+    manager.task_states.lock().await.insert(
+        task_id,
+        crate::manager::TaskRuntimeState {
+            task_id,
+            executor_task_id: "edl-active-task".to_string(),
+            url: "https://example.invalid/active-model.gguf".to_string(),
+            download_dir: directory,
+            filename: "active-model.gguf".to_string(),
+            status: super::DownloadTaskStatus::Downloading,
+            verification_required: true,
+            retry_count: 0,
+            total_bytes: Some(100),
+            completed_bytes: 10,
+            download_speed: 1,
+            last_progress_at: std::time::Instant::now(),
+            waiters: Vec::new(),
+        },
+    );
+
     manager.shutdown().await?;
+    let snapshot = manager
+        .get_task(task_id)
+        .await?
+        .ok_or("关闭后下载任务记录不存在")?;
+    assert_eq!(snapshot.status, super::DownloadTaskStatus::Cancelled);
     assert!(!manager.is_executor_running().await?);
     Ok(())
 }

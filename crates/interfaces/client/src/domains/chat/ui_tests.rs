@@ -478,6 +478,30 @@ async fn can_send_from_another_conversation_while_generation_is_pending() {
 }
 
 #[tokio::test]
+async fn ready_conversation_remains_usable_while_another_model_is_preparing() {
+    let mut state = super::super::chat();
+    assert!(super::super::select(&mut state, super::super::READY_MODEL));
+    let ready_conversation = state.active_conversation().expect("已就绪会话").id.clone();
+    state.new_conversation();
+    assert!(state.set_model(super::super::MODEL));
+    let preparation = state.preparation().expect("另一模型的准备任务").run_id;
+    assert!(state.start_preparation(preparation).is_some());
+    assert!(state.select_conversation(&ready_conversation));
+
+    let backend = Rc::new(ControlledBackend::default());
+    let mut ui = Ui::mount(
+        VirtualDom::new(super::super::super::ChatHome)
+            .with_root_context(state)
+            .with_root_context(BackendHandle(backend.clone())),
+    );
+    let input = ui.probe.find("aria-label", "输入消息或指令", "input");
+    assert!(!ui.probe.attributes[&input.0].contains_key("disabled"));
+    ui.input("输入消息或指令", "已就绪模型仍可使用");
+    ui.click("chat-send-button");
+    assert!(backend.calls.borrow().iter().any(|call| call == "generate"));
+}
+
+#[tokio::test]
 async fn model_preparation_keeps_session_navigation_available_and_resumes_its_prompt() {
     let (release, wait) = tokio::sync::oneshot::channel();
     let backend = Rc::new(ControlledBackend {
@@ -868,6 +892,49 @@ impl Ui {
     }
 }
 #[tokio::test]
+async fn first_use_waits_for_model_choice_without_starting_deployment() {
+    let service = CatalogServer::start("downloadable", false, false).await;
+    let backend = Rc::new(ControlledBackend::default());
+    let mut state = ChatState::default();
+    state.finish_preference_load();
+    let mut ui = Ui::mount(
+        VirtualDom::new(super::super::super::ChatHome)
+            .with_root_context(BackendHandle(backend.clone()))
+            .with_root_context(service.client.clone())
+            .with_root_context(state),
+    );
+
+    assert!(
+        ui.probe.text.contains("点击上方「选择模型」")
+            || ui.probe.static_text.contains("点击上方「选择模型」"),
+        "空白页说明缺失"
+    );
+    let input = ui.probe.find("aria-label", "输入消息或指令", "input");
+    assert!(ui.probe.attributes[&input.0]["placeholder"].contains("尚未选择"));
+    assert!(backend.calls.borrow().is_empty());
+    assert!(service.requests.lock().expect("请求记录").is_empty());
+
+    ui.click("chat-model-trigger");
+    ui.wait_for(|probe| probe.text.contains("测试型号")).await;
+    assert!(backend.calls.borrow().is_empty());
+    ui.click("chat-model-option");
+    ui.wait_for(|probe| {
+        probe.attributes.values().any(|attributes| {
+            attributes
+                .get("aria-label")
+                .is_some_and(|label| label == "选择并检查硬件兼容性")
+        })
+    })
+    .await;
+    for requirement in ["显存 6.00G", "内存 12.00G", "磁盘 6.00G"] {
+        assert!(
+            ui.probe.text.contains(requirement),
+            "缺少资源提示：{requirement}"
+        );
+    }
+    assert!(backend.calls.borrow().is_empty(), "预览不能自行下载或部署");
+}
+#[tokio::test]
 async fn catalog_handoff_detects_once_and_stops_without_artifact_or_deployment() {
     let service = CatalogServer::start("downloadable", false, false).await;
     let backend = Rc::new(ControlledBackend::default());
@@ -908,7 +975,8 @@ async fn catalog_handoff_detects_once_and_stops_without_artifact_or_deployment()
     ui.click("chat-send-button");
     assert_eq!(*backend.calls.borrow(), vec!["hardware"]);
     let calls = service.requests.lock().expect("请求记录");
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3, "已安装版本优先查本机，然后再查询在线目录");
+    assert!(calls.iter().any(|call| call.contains("local_only=true")));
     assert!(!calls
         .iter()
         .any(|call| call.contains("/api/node/models/manifests")));

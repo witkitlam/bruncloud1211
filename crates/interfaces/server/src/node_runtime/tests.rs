@@ -127,6 +127,7 @@ fn absent_explicit_runtime_path_allows_managed_cache_resolution() {
 #[ignore = "需要本机 llama-server 与 GGUF 模型"]
 async fn llama_runtime_adapter_plans_verified_local_artifact() {
     let model_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(model_file.path(), b"fixture-gguf").unwrap();
     let model_path = model_file.path().canonicalize().unwrap();
     let executable_file = tempfile::NamedTempFile::new().unwrap();
     let executable = executable_file.path().canonicalize().unwrap();
@@ -138,6 +139,7 @@ async fn llama_runtime_adapter_plans_verified_local_artifact() {
     let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
 
     let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(Some("1"));
     let plan = adapter.plan(&runtime, &artifact).await.unwrap();
     let port = plan.process.args[5].parse::<u16>().unwrap();
 
@@ -155,7 +157,7 @@ async fn llama_runtime_adapter_plans_verified_local_artifact() {
     assert_eq!(plan.process.args[6], "--alias");
     assert_eq!(plan.process.args[7], "local-model");
     assert_eq!(plan.process.args[8], "--parallel");
-    assert!(plan.process.args[9].parse::<u32>().unwrap() > 0);
+    assert_eq!(plan.process.args[9], "1");
     assert_eq!(plan.local_endpoint, format!("http://127.0.0.1:{port}"));
     assert_eq!(
         plan.readiness.endpoint,
@@ -165,7 +167,10 @@ async fn llama_runtime_adapter_plans_verified_local_artifact() {
 
 #[tokio::test]
 async fn terminal_runtime_auth_uses_private_key_file_without_exposing_key_in_args() {
+    let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(Some("1"));
     let model_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(model_file.path(), b"fixture-gguf").unwrap();
     let model_path = model_file.path().canonicalize().unwrap();
     let artifact =
         PreparedArtifact::new(&model_path, ArtifactVerificationStatus::Verified).unwrap();
@@ -208,7 +213,29 @@ fn node_slot_configuration_accepts_only_positive_decimal_values() {
     }
     assert_eq!(super::parse_node_slots("1").unwrap(), 1);
     assert_eq!(super::parse_node_slots("4294967295").unwrap(), u32::MAX);
-    assert_eq!(super::DEFAULT_NODE_MODEL_SLOTS, 3);
+    assert_eq!(super::DEFAULT_NODE_MODEL_SLOTS, 2);
+    assert_eq!(super::MAX_NODE_MODEL_SLOTS, 3);
+}
+
+#[test]
+fn model_slot_count_tracks_available_memory_and_the_configured_ceiling() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let qwen4b_bytes = 5 * gib / 2;
+    assert_eq!(
+        super::safe_node_slots(qwen4b_bytes, 18 * gib, 24 * gib, 3).unwrap(),
+        3
+    );
+    assert_eq!(
+        super::safe_node_slots(qwen4b_bytes, 18 * gib, 24 * gib, 2).unwrap(),
+        2
+    );
+    assert_eq!(
+        super::safe_node_slots(qwen4b_bytes, 10 * gib, 16 * gib, 3).unwrap(),
+        1
+    );
+    assert!(super::safe_node_slots(qwen4b_bytes, 4 * gib, 16 * gib, 3).is_err());
+    assert!(super::safe_node_slots(0, 18 * gib, 24 * gib, 3).is_err());
+    assert!(super::safe_node_slots(qwen4b_bytes, 18 * gib, 24 * gib, 0).is_err());
 }
 
 #[test]
@@ -225,9 +252,11 @@ fn terminal_context_size_is_bounded() {
 #[tokio::test]
 async fn terminal_plan_includes_bounded_context() {
     let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
+    let _slot_env = NodeSlotEnv::set(Some("1"));
     let previous = std::env::var_os("BURNCLOUD_TERMINAL_CONTEXT_SIZE");
     std::env::set_var("BURNCLOUD_TERMINAL_CONTEXT_SIZE", "4096");
     let model_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(model_file.path(), b"fixture-gguf").unwrap();
     let artifact =
         PreparedArtifact::new(model_file.path(), ArtifactVerificationStatus::Verified).unwrap();
     let runtime = PreparedRuntime {
@@ -251,10 +280,13 @@ async fn terminal_plan_includes_bounded_context() {
 }
 
 #[tokio::test]
-async fn llama_runtime_artifact_plan_uses_three_parallel_slots_by_default() {
+async fn llama_runtime_artifact_plan_uses_dynamic_slots_with_a_two_slot_ceiling() {
     let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
     let _slot_env = NodeSlotEnv::set(None);
+    let previous_context = std::env::var_os("BURNCLOUD_TERMINAL_CONTEXT_SIZE");
+    std::env::remove_var("BURNCLOUD_TERMINAL_CONTEXT_SIZE");
     let model_file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(model_file.path(), b"fixture-gguf").unwrap();
     let model_path = model_file.path().canonicalize().unwrap();
     let artifact =
         PreparedArtifact::new(&model_path, ArtifactVerificationStatus::Verified).unwrap();
@@ -264,13 +296,24 @@ async fn llama_runtime_artifact_plan_uses_three_parallel_slots_by_default() {
     let adapter = LlamaCppRuntimeAdapter::new("local-model".to_string());
 
     let plan = adapter.plan(&runtime, &artifact).await.unwrap();
+    match previous_context {
+        Some(value) => std::env::set_var("BURNCLOUD_TERMINAL_CONTEXT_SIZE", value),
+        None => std::env::remove_var("BURNCLOUD_TERMINAL_CONTEXT_SIZE"),
+    }
 
     assert_eq!(plan.process.args[8], "--parallel");
-    assert_eq!(plan.process.args[9], "3");
+    assert_eq!(plan.process.args[9], "2");
+    let cors = plan
+        .process
+        .args
+        .iter()
+        .position(|value| value == "--cors-origins")
+        .unwrap();
+    assert_eq!(plan.process.args[cors + 1], "localhost");
 }
 
 #[tokio::test]
-async fn llama_runtime_model_url_plan_uses_three_parallel_slots_by_default() {
+async fn llama_runtime_model_url_plan_uses_one_parallel_slot_by_default() {
     use burncloud_node_runtime::ModelUrlRuntimeAdapter;
 
     let _slot_env_lock = NODE_SLOT_ENV_LOCK.lock().await;
@@ -290,7 +333,7 @@ async fn llama_runtime_model_url_plan_uses_three_parallel_slots_by_default() {
         .position(|argument| argument == "--parallel")
         .unwrap();
 
-    assert_eq!(plan.process.args[parallel_index + 1], "3");
+    assert_eq!(plan.process.args[parallel_index + 1], "1");
 }
 
 #[tokio::test]

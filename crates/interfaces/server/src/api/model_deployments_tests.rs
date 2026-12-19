@@ -146,13 +146,26 @@ async fn existing_matching_model_is_recovered_without_a_download_record(
 async fn verified_old_directory_artifact_is_reused_by_full_identity(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
+    let models = directory.path().join("models");
+    tokio::fs::create_dir_all(&models).await?;
+    struct RestoreModelDirectory(Option<std::ffi::OsString>);
+    impl Drop for RestoreModelDirectory {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+                None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+            }
+        }
+    }
+    let _restore = RestoreModelDirectory(std::env::var_os("BURNCLOUD_MODEL_DATA_DIR"));
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &models);
     let db_path = directory.path().join("test.db");
     let database = Arc::new(
         create_database_with_url(&sqlite_url(&db_path.to_string_lossy(), cfg!(windows), true))
             .await?,
     );
     let store = burncloud_database_sys::DownloadDB::new_shared_db(database.clone()).await?;
-    let file = directory.path().join("model.gguf");
+    let file = models.join("model.gguf");
     tokio::fs::write(&file, b"0123456789").await?;
     let uri = "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/model.gguf";
     let checksum = "sha256:84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882";
@@ -165,7 +178,7 @@ async fn verified_old_directory_artifact_is_reused_by_full_identity(
         backend: RequestedBackend::Auto,
     };
     let id = store
-        .insert_task(uri, &directory.path().to_string_lossy(), "model.gguf")
+        .insert_task(uri, &models.to_string_lossy(), "model.gguf")
         .await?;
     store
         .set_identity(
@@ -430,6 +443,15 @@ fn cuda_backend_preflight_rejects_request_without_falling_back_to_cpu() {
 
 #[test]
 fn runtime_preparation_errors_keep_stable_codes_without_exposing_diagnostics() {
+    assert_eq!(
+        runtime_failure_details(
+            "PlanFailed: runtime launch planning failed: 当前可用内存不足以安全启动一个模型槽位; available=private"
+        ),
+        Some((
+            "insufficient_available_memory",
+            "当前可用内存不足以安全启动该模型，请关闭其他占内存程序后重试"
+        ))
+    );
     assert_eq!(
         runtime_failure_details(
             "runtime preparation failed: runtime_checksum_mismatch: local path secret",

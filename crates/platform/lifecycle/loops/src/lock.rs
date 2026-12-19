@@ -40,20 +40,11 @@ impl Drop for LoopRunLock {
 }
 
 fn is_process_alive(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        use std::process::Command;
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
-            .map(|o| {
-                let out = String::from_utf8_lossy(&o.stdout);
-                out.contains(&pid.to_string()) && !out.contains("No tasks")
-            })
-            .unwrap_or(false)
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), false);
+    system.process(pid).is_some()
 }

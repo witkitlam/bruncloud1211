@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
+use sysinfo::System;
 use tempfile::NamedTempFile;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +38,9 @@ use probe::{
 
 static RUNTIME_INSTALLS: OnceLock<RuntimeInstallRegistry> = OnceLock::new();
 
-const DEFAULT_NODE_MODEL_SLOTS: u32 = 3;
+const DEFAULT_NODE_MODEL_SLOTS: u32 = 2;
+const MAX_NODE_MODEL_SLOTS: u32 = 3;
+const MIN_SYSTEM_MEMORY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct LlamaCppRuntimePreparer;
@@ -596,6 +599,12 @@ impl RuntimeAdapter for LlamaCppRuntimeAdapter {
         // 使用系统分配的空闲 loopback 端口，避免硬编码端口与其他服务冲突。
         let port = allocate_loopback_port().await?;
         let local_endpoint = format!("http://127.0.0.1:{port}");
+        let model_size_bytes = artifact
+            .local_path()
+            .metadata()
+            .map_err(|error| RuntimeAdapterError::PlanFailed(error.to_string()))?
+            .len();
+        let slots = configured_node_slots(Some(model_size_bytes))?;
         let mut args = vec![
             "-m".to_string(),
             artifact.local_path().to_string_lossy().into_owned(),
@@ -606,17 +615,16 @@ impl RuntimeAdapter for LlamaCppRuntimeAdapter {
             "--alias".to_string(),
             self.model_id.clone(),
             "--parallel".to_string(),
-            configured_node_slots()?.to_string(),
+            slots.to_string(),
         ];
         args.extend(self.api_key_arguments()?);
+        args.extend(["--cors-origins".to_string(), "localhost".to_string()]);
         if let Ok(raw) = std::env::var("BURNCLOUD_TERMINAL_CONTEXT_SIZE") {
             args.extend([
                 "--ctx-size".to_string(),
                 parse_terminal_context_size(&raw)?.to_string(),
                 "--log-verbosity".to_string(),
                 "2".to_string(),
-                "--cors-origins".to_string(),
-                "localhost".to_string(),
             ]);
         }
         Ok(ProcessPlan {
@@ -696,9 +704,10 @@ impl ModelUrlRuntimeAdapter for LlamaCppRuntimeAdapter {
             "--alias".to_string(),
             self.model_id.clone(),
             "--parallel".to_string(),
-            configured_node_slots()?.to_string(),
+            configured_node_slots(None)?.to_string(),
         ];
         args.extend(self.api_key_arguments()?);
+        args.extend(["--cors-origins".to_string(), "localhost".to_string()]);
         Ok(ProcessPlan {
             process: ProcessSpec {
                 program: runtime.executable.clone(),
@@ -713,14 +722,67 @@ impl ModelUrlRuntimeAdapter for LlamaCppRuntimeAdapter {
     }
 }
 
-fn configured_node_slots() -> Result<u32, RuntimeAdapterError> {
-    match std::env::var("BURNCLOUD_NODE_MODEL_SLOTS") {
-        Ok(raw) => parse_node_slots(&raw),
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_NODE_MODEL_SLOTS),
-        Err(error) => Err(RuntimeAdapterError::PlanFailed(format!(
-            "failed to read BURNCLOUD_NODE_MODEL_SLOTS: {error}"
-        ))),
+fn configured_node_slots(model_size_bytes: Option<u64>) -> Result<u32, RuntimeAdapterError> {
+    let (configured_limit, explicit_limit) = match std::env::var("BURNCLOUD_NODE_MODEL_SLOTS") {
+        Ok(raw) => (parse_node_slots(&raw)?, true),
+        Err(std::env::VarError::NotPresent) => (DEFAULT_NODE_MODEL_SLOTS, false),
+        Err(error) => {
+            return Err(RuntimeAdapterError::PlanFailed(format!(
+                "failed to read BURNCLOUD_NODE_MODEL_SLOTS: {error}"
+            )));
+        }
+    };
+    if configured_limit > MAX_NODE_MODEL_SLOTS {
+        tracing::warn!(
+            requested_slots = configured_limit,
+            maximum_slots = MAX_NODE_MODEL_SLOTS,
+            "requested model slot ceiling exceeds the safe product limit and was capped"
+        );
     }
+    let configured_limit = configured_limit.min(MAX_NODE_MODEL_SLOTS);
+    let Some(model_size_bytes) = model_size_bytes else {
+        // A remote URL has no verified local file size to base a memory estimate on.
+        return Ok(if explicit_limit { configured_limit } else { 1 });
+    };
+    let mut system = System::new();
+    system.refresh_memory();
+    safe_node_slots(
+        model_size_bytes,
+        system.available_memory(),
+        system.total_memory(),
+        configured_limit,
+    )
+}
+
+fn safe_node_slots(
+    model_size_bytes: u64,
+    available_memory_bytes: u64,
+    total_memory_bytes: u64,
+    configured_limit: u32,
+) -> Result<u32, RuntimeAdapterError> {
+    if model_size_bytes == 0
+        || available_memory_bytes == 0
+        || total_memory_bytes == 0
+        || configured_limit == 0
+    {
+        return Err(RuntimeAdapterError::PlanFailed(
+            "本机内存或模型文件大小无效，无法安全计算并发槽位".into(),
+        ));
+    }
+    let per_slot_estimate = model_size_bytes
+        .checked_mul(2)
+        .ok_or_else(|| RuntimeAdapterError::PlanFailed("模型内存估算超出支持范围".into()))?;
+    let system_reserve = (total_memory_bytes / 8).max(MIN_SYSTEM_MEMORY_RESERVE_BYTES);
+    let usable_memory = available_memory_bytes.saturating_sub(system_reserve);
+    let available_slots = usable_memory / per_slot_estimate;
+    if available_slots == 0 {
+        return Err(RuntimeAdapterError::PlanFailed(
+            "当前可用内存不足以安全启动一个模型槽位；请关闭其他占内存程序后重试".into(),
+        ));
+    }
+    let available_slots = u32::try_from(available_slots.min(u64::from(MAX_NODE_MODEL_SLOTS)))
+        .map_err(|error| RuntimeAdapterError::PlanFailed(error.to_string()))?;
+    Ok(available_slots.min(configured_limit))
 }
 
 fn parse_terminal_context_size(raw: &str) -> Result<u32, RuntimeAdapterError> {

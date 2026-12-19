@@ -1,8 +1,12 @@
 use sqlx::{
     any::{AnyConnectOptions, AnyPoolOptions, AnyRow},
-    AnyPool,
+    AnyPool, Connection,
 };
-use std::str::FromStr;
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use crate::error::{DatabaseError, Result};
 
@@ -105,6 +109,12 @@ pub struct Database {
 }
 
 impl Database {
+    /// Open the default BurnCloud database, honoring `BURNCLOUD_DATABASE_URL` only when set.
+    ///
+    /// Without an override, the database is stored as `BurnCloud/data.db` under the
+    /// operating system's per-user local data directory. On macOS/Linux, a previous
+    /// `~/.burncloud/data.db` is copied with SQLite's backup operation when the new
+    /// destination is absent; the old file is retained.
     pub async fn new() -> Result<Self> {
         // Check environment variable for DB connection
         let database_url = if let Ok(url) = std::env::var("BURNCLOUD_DATABASE_URL") {
@@ -112,6 +122,7 @@ impl Database {
         } else {
             // Default to local SQLite
             let default_path = get_default_database_path()?;
+            migrate_legacy_database_if_missing(&default_path).await?;
             create_directory_if_not_exists(&default_path)?;
 
             // BURNCLOUD_FRESH_DB=1: delete the SQLite file so the next connection
@@ -361,50 +372,164 @@ pub fn is_windows() -> bool {
     cfg!(target_os = "windows")
 }
 
+/// Resolve the platform-standard BurnCloud GUI/server database file path.
+///
+/// macOS uses `~/Library/Application Support/BurnCloud/data.db`, Windows uses
+/// `%LOCALAPPDATA%/BurnCloud/data.db`, and Linux uses `~/.local/share/BurnCloud/data.db`.
 pub fn get_default_database_path() -> Result<std::path::PathBuf> {
-    let db_dir = if is_windows() {
-        // Windows: %USERPROFILE%\AppData\Local\BurnCloud
-        // USERPROFILE must be an absolute path. Empty/relative values would make
-        // `AppData/...` relative to the current working directory; during tests that
-        // previously created `crates/platform/storage/database/AppData/` inside the repo.
-        let user_profile = std::env::var("USERPROFILE")
-            .map_err(|e| DatabaseError::PathResolution(format!("USERPROFILE not found: {}", e)))?;
-        let user_profile = user_profile.trim();
-        if user_profile.is_empty() {
-            return Err(DatabaseError::PathResolution(
-                "USERPROFILE is empty".to_string(),
-            ));
-        }
+    Ok(default_data_directory()?.join("data.db"))
+}
 
-        let user_profile = std::path::PathBuf::from(user_profile);
-        if !user_profile.is_absolute() {
-            return Err(DatabaseError::PathResolution(format!(
-                "USERPROFILE must be an absolute path: {}",
-                user_profile.display()
-            )));
-        }
+fn default_data_directory() -> Result<PathBuf> {
+    dirs::data_local_dir()
+        .map(|directory| directory.join("BurnCloud"))
+        .ok_or_else(|| DatabaseError::PathResolution("无法解析当前用户的本地数据目录".into()))
+}
 
-        user_profile.join("AppData").join("Local").join("BurnCloud")
-    } else {
-        // Linux: ~/.burncloud
-        dirs::home_dir()
-            .ok_or_else(|| DatabaseError::PathResolution("Home directory not found".to_string()))?
-            .join(".burncloud")
+fn legacy_database_path() -> Option<PathBuf> {
+    (!is_windows())
+        .then(dirs::home_dir)
+        .flatten()
+        .map(|home| home.join(".burncloud").join("data.db"))
+}
+
+async fn migrate_legacy_database_if_missing(destination: &Path) -> Result<()> {
+    if destination.exists() {
+        return Ok(());
+    }
+    let Some(source) = legacy_database_path().filter(|path| path.is_file()) else {
+        return Ok(());
     };
+    migrate_database_if_missing(&source, destination).await
+}
 
-    Ok(db_dir.join("data.db"))
+async fn migrate_database_if_missing(source: &Path, destination: &Path) -> Result<()> {
+    if destination.exists() || !source.is_file() {
+        return Ok(());
+    }
+    if let Some(source_directory) = source.parent() {
+        set_private_permissions(source_directory, true)?;
+    }
+    set_private_permissions(source, false)?;
+    let parent = destination
+        .parent()
+        .ok_or_else(|| DatabaseError::PathResolution("目标数据库路径缺少父目录".into()))?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        DatabaseError::DirectoryCreation(format!("{}: {error}", parent.display()))
+    })?;
+    set_private_permissions(parent, true)?;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| DatabaseError::PathResolution(error.to_string()))?
+        .as_nanos();
+    let temporary = parent.join(format!(
+        ".{}.migration-{}-{nonce}.tmp",
+        destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("data.db"),
+        std::process::id()
+    ));
+
+    if let Err(error) = backup_sqlite_database(source, &temporary).await {
+        cleanup_migration_temporary(&temporary, "清理失败的数据库迁移临时文件失败");
+        return Err(error);
+    }
+
+    publish_migrated_database(&temporary, destination)
+}
+
+fn publish_migrated_database(temporary: &Path, destination: &Path) -> Result<()> {
+    // A hard link publishes the completed same-volume backup without replacing a database
+    // created concurrently by another first-starting process.
+    let publish_result = std::fs::hard_link(temporary, destination);
+    cleanup_migration_temporary(temporary, "清理数据库迁移临时硬链接失败");
+    match publish_result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(DatabaseError::DirectoryCreation(format!(
+            "发布迁移后的数据库 {} 失败: {error}",
+            destination.display()
+        ))),
+    }
+}
+
+fn cleanup_migration_temporary(path: &Path, message: &str) {
+    if let Err(cleanup_error) = std::fs::remove_file(path) {
+        tracing::warn!(
+            path = %path.display(),
+            %cleanup_error,
+            message = message
+        );
+    }
+}
+
+fn set_private_permissions(path: &Path, directory: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if directory { 0o700 } else { 0o600 };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+            DatabaseError::DirectoryCreation(format!("{}: {error}", path.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, directory);
+    Ok(())
+}
+
+async fn backup_sqlite_database(source: &Path, destination: &Path) -> Result<()> {
+    sqlx::any::install_default_drivers();
+    let source_url = sqlite_url(&source.to_string_lossy(), cfg!(windows), false);
+    let mut source_connection = sqlx::SqliteConnection::connect(&source_url)
+        .await
+        .map_err(DatabaseError::Connection)?;
+    sqlx::query("VACUUM INTO ?")
+        .bind(destination.to_string_lossy().as_ref())
+        .execute(&mut source_connection)
+        .await
+        .map_err(DatabaseError::Connection)?;
+    source_connection
+        .close()
+        .await
+        .map_err(DatabaseError::Connection)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600)).map_err(
+            |error| DatabaseError::DirectoryCreation(format!("{}: {error}", destination.display())),
+        )?;
+    }
+
+    let destination_url = sqlite_url(&destination.to_string_lossy(), cfg!(windows), false);
+    let destination_connection = DatabaseConnection::new(&destination_url).await?;
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(destination_connection.pool())
+        .await
+        .map_err(DatabaseError::Connection)?;
+    destination_connection.close().await;
+    if integrity != "ok" {
+        return Err(DatabaseError::Connection(sqlx::Error::Protocol(format!(
+            "迁移后的 SQLite 完整性检查失败: {integrity}"
+        ))));
+    }
+    Ok(())
 }
 
 fn create_directory_if_not_exists(path: &std::path::Path) -> Result<()> {
     if let Some(parent) = path.parent() {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                DatabaseError::DirectoryCreation(format!("{}: {}", parent.display(), e))
-            })?;
-        }
+        std::fs::create_dir_all(parent).map_err(|e| {
+            DatabaseError::DirectoryCreation(format!("{}: {}", parent.display(), e))
+        })?;
+        set_private_permissions(parent, true)?;
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "database_migration_tests.rs"]
+mod database_migration_tests;
 
 #[cfg(test)]
 mod tests {

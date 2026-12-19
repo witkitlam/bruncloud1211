@@ -6,11 +6,11 @@
 
 ## 管理器生命周期
 
-`is_executor_running().await` 查询 edl 子进程状态；发现子进程已退出时会回收其句柄，后续查询返回 `false`。调用 `shutdown().await` 会取消并等待监控循环、关闭 JSON-RPC，再终止并回收子进程。重复关闭安全；终止失败时保留子进程句柄，以便再次关闭或查询状态。
+`is_executor_running().await` 查询 edl 子进程状态；发现子进程已退出时会回收其句柄，后续查询返回 `false`。调用 `shutdown().await` 会取消并等待监控循环、关闭 JSON-RPC，再终止并回收子进程。`shutdown` 通过共享引用调用，供持有下载管理器的 Server 在完全退出时统一收尾。重复关闭安全；终止失败时保留子进程句柄，以便再次关闭或查询状态。
 
 ```rust,no_run
 # async fn example() -> Result<(), burncloud_download::DownloadError> {
-let mut manager = burncloud_download::DownloadManager::new().await?;
+let manager = burncloud_download::DownloadManager::new().await?;
 if manager.is_executor_running().await? {
     manager.shutdown().await?;
 }

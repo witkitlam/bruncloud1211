@@ -170,14 +170,14 @@ pub(crate) async fn spawn_isolated_app() -> IsolatedApp {
         .expect("register isolated test administrator");
     assert!(
         registration["success"].as_bool().unwrap_or(false),
-        "isolated administrator registration failed: {registration}"
+        "isolated administrator registration failed"
     );
     let roles = registration["data"]["roles"]
         .as_array()
         .expect("isolated registration must return roles");
     assert!(
         roles.iter().any(|role| role.as_str() == Some("admin")),
-        "first isolated user must have administrator role: {registration}"
+        "first isolated user must have administrator role"
     );
     let admin_token = registration["data"]["token"]
         .as_str()
@@ -331,19 +331,19 @@ async fn ensure_test_admin(base_url: &str) -> String {
 
             assert!(
                 status.is_success(),
-                "test admin registration failed with {status}: {body}"
+                "test admin registration failed with {status}"
             );
             assert_eq!(
                 body["data"]["roles"]
                     .as_array()
                     .map(|roles| roles.iter().any(|role| role.as_str() == Some("admin"))),
                 Some(true),
-                "isolated test database must promote the first real user to admin: {body}"
+                "isolated test database must promote the first real user to admin"
             );
 
             body["data"]["token"]
                 .as_str()
-                .unwrap_or_else(|| panic!("test admin registration returned no JWT: {body}"))
+                .unwrap_or_else(|| panic!("test admin registration returned no JWT"))
                 .to_string()
         })
         .await

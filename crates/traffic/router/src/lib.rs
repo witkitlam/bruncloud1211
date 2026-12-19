@@ -404,6 +404,320 @@ struct ProxyResult {
     request_log_data: Option<RequestLogData>,
 }
 
+/// 在流式响应结束后再结算并写入 Router 日志。
+///
+/// 流式响应的 Token 统计发生在响应体被下游消费时；如果在返回响应头后立刻
+/// 结算，计数器仍然是 0，延迟也只包含首段响应时间。这个上下文由响应体守卫
+/// 持有，响应自然结束或被客户端取消时只触发一次。
+struct RequestFinalization {
+    state: AppState,
+    request_id: String,
+    path: String,
+    user_id: String,
+    user_token: String,
+    model_name: Option<String>,
+    is_batch_request: bool,
+    is_priority_request: bool,
+    video_duration_secs: i64,
+    video_sample_count: i64,
+    seedance_duration_secs: i64,
+    seedance_resolution: String,
+    token_counter: Arc<UnifiedTokenCounter>,
+    start_time: Instant,
+    upstream_id: Option<String>,
+    final_status: StatusCode,
+    pricing_region: Option<String>,
+    shaper_outcome: Option<(String, String)>,
+    routing_decision: Option<model_router::RoutingDecision>,
+    sched_request_color: TrafficColor,
+    error_type: Option<String>,
+    request_log_data: Option<RequestLogData>,
+}
+
+impl RequestFinalization {
+    #[allow(
+        clippy::cognitive_complexity,
+        clippy::too_many_lines,
+        reason = "结算、日志和流式完成状态必须在同一生命周期边界内保持一致"
+    )]
+    async fn finalize(self) {
+        let Self {
+            state,
+            request_id,
+            path,
+            user_id,
+            user_token,
+            model_name,
+            is_batch_request,
+            is_priority_request,
+            video_duration_secs,
+            video_sample_count,
+            seedance_duration_secs,
+            seedance_resolution,
+            token_counter,
+            start_time,
+            upstream_id,
+            final_status,
+            pricing_region,
+            shaper_outcome,
+            routing_decision,
+            sched_request_color,
+            error_type,
+            request_log_data,
+        } = self;
+
+        let usage = token_counter.get_usage();
+        let veo_tokens = if model_name
+            .as_deref()
+            .is_some_and(|m| m.to_lowercase().contains("veo"))
+        {
+            video_duration_secs * video_sample_count
+        } else {
+            0
+        };
+        let usage = inject_video_tokens_if_empty(final_status, usage, veo_tokens, "veo");
+        let resolution_weight = if seedance_resolution == "720p" {
+            SEEDANCE_RESOLUTION_WEIGHT_HD
+        } else {
+            SEEDANCE_RESOLUTION_WEIGHT_SD
+        };
+        let seedance_tokens = seedance_duration_secs * resolution_weight;
+        let usage = inject_video_tokens_if_empty(final_status, usage, seedance_tokens, "seedance");
+
+        let (cost, cost_breakdown, cost_status) = if !usage.is_empty() {
+            if let Some(model) = &model_name {
+                match state
+                    .cost_calculator
+                    .calculate(
+                        model,
+                        &usage,
+                        &request_id,
+                        is_batch_request,
+                        is_priority_request,
+                        pricing_region.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(result) => (result.usd_amount_nano, result.breakdown, Some("ok".into())),
+                    Err(burncloud_commerce_billing::BillingError::PriceNotFound(model)) => {
+                        tracing::warn!(model = %model, "PriceNotFound — no price configured for this model");
+                        state
+                            .billing_post_settle_price_missing_count
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        (0, Default::default(), Some("price_missing".into()))
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Cost calculation error for streaming request");
+                        (0, Default::default(), Some("calc_error".into()))
+                    }
+                }
+            } else {
+                (0, Default::default(), Some("no_model".into()))
+            }
+        } else if error_type.is_some() {
+            (0, Default::default(), Some("upstream_error".into()))
+        } else {
+            (0, Default::default(), None)
+        };
+
+        if model_name.is_none() && cost > 0 {
+            tracing::warn!(cost, %request_id, "cost > 0 but model unknown — reconciliation data degraded");
+        }
+
+        let layer_decision = {
+            let scheduler = routing_decision
+                .as_ref()
+                .map(|decision| decision.to_label());
+            let shaper = shaper_outcome.as_ref().map(|(label, _)| label.as_str());
+            match (scheduler, shaper) {
+                (Some(label), _) => Some(label),
+                (None, Some(label)) => Some(label.to_string()),
+                (None, None) => None,
+            }
+        };
+        let traffic_color = shaper_outcome
+            .as_ref()
+            .map(|(_, color)| color.clone())
+            .or_else(|| Some(sched_request_color.as_char().to_string()));
+
+        tracing::info!(
+            request_id = %request_id,
+            path = %path,
+            model = ?model_name,
+            channel = ?upstream_id,
+            status = final_status.as_u16(),
+            latency_ms = start_time.elapsed().as_millis() as i64,
+            prompt_tokens = usage.input_tokens,
+            completion_tokens = usage.output_tokens,
+            cost_nano = cost,
+            layer = ?layer_decision,
+            color = ?traffic_color,
+            "request completed"
+        );
+
+        if cost > 0 {
+            match RouterDatabase::deduct_quota(&state.db, &user_id, &user_token, cost).await {
+                Ok(within_limit) if !within_limit => tracing::debug!(
+                    user_id = %user_id,
+                    cost,
+                    "request settlement completed and exhausted the credential quota"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::error!(
+                    user_id = %user_id,
+                    cost,
+                    %error,
+                    "request settlement failed"
+                ),
+            }
+        }
+
+        let log = RouterLog {
+            id: 0,
+            request_id: request_id.clone(),
+            user_id: Some(user_id.clone()),
+            path,
+            upstream_id,
+            status_code: final_status.as_u16() as i32,
+            latency_ms: start_time.elapsed().as_millis() as i64,
+            prompt_tokens: usage.input_tokens as i32,
+            completion_tokens: usage.output_tokens as i32,
+            cost,
+            model: model_name.clone(),
+            cache_read_tokens: usage.cache_read_tokens as i32,
+            reasoning_tokens: usage.reasoning_tokens as i32,
+            pricing_region,
+            video_tokens: usage.video_tokens as i32,
+            cache_write_tokens: usage.cache_write_tokens as i32,
+            audio_input_tokens: usage.audio_input_tokens as i32,
+            audio_output_tokens: usage.audio_output_tokens as i32,
+            image_tokens: usage.image_tokens as i32,
+            embedding_tokens: usage.embedding_tokens as i32,
+            input_cost: cost_breakdown.input_cost,
+            output_cost: cost_breakdown.output_cost,
+            cache_read_cost: cost_breakdown.cache_read_cost,
+            cache_write_cost: cost_breakdown.cache_write_cost,
+            audio_cost: cost_breakdown.audio_cost,
+            image_cost: cost_breakdown.image_cost,
+            video_cost: cost_breakdown.video_cost,
+            reasoning_cost: cost_breakdown.reasoning_cost,
+            embedding_cost: cost_breakdown.embedding_cost,
+            layer_decision,
+            traffic_color,
+            cost_status,
+            error_type,
+            created_at: None,
+        };
+        if state.log_tx.send(log).await.is_err() {
+            tracing::error!(
+                cost,
+                "billing log channel full or closed — request cost NOT recorded"
+            );
+        }
+
+        if let Some(log_data) = request_log_data {
+            let request_log = RouterRequestLog {
+                id: 0,
+                request_id,
+                request_body: log_data.request_body,
+                request_body_truncated: log_data.request_body_truncated,
+                request_headers: log_data.request_headers,
+                response_body: log_data.response_body,
+                response_body_truncated: log_data.response_body_truncated,
+                response_status: Some(final_status.as_u16() as i32),
+                stream_chunk_count: log_data.stream_chunk_count as i32,
+                stream_first_chunk_latency_ms: log_data
+                    .stream_first_chunk_latency_ms
+                    .map(|v| v as i64),
+                stream_last_chunk_latency_ms: log_data
+                    .stream_last_chunk_latency_ms
+                    .map(|v| v as i64),
+                candidates: (!log_data.candidates.is_empty()).then(|| {
+                    serde_json::to_string(&log_data.candidates).unwrap_or_else(|_| "[]".into())
+                }),
+                candidates_count: log_data.candidates_count,
+                affinity_key: log_data.affinity_key,
+                affinity_hit_channel_id: log_data.affinity_hit_channel_id,
+                failover_history: (!log_data.failover_history.is_empty()).then(|| {
+                    serde_json::to_string(&log_data.failover_history)
+                        .unwrap_or_else(|_| "[]".into())
+                }),
+                storage_policy: state.request_log_storage_policy.as_str().to_string(),
+                created_at: None,
+            };
+            if let Err(error) = state.request_log_tx.try_send(request_log) {
+                tracing::debug!(%error, "request log dropped (channel full or closed)");
+            }
+        }
+    }
+}
+
+struct DeferredFinalizationGuard(Option<RequestFinalization>);
+
+impl Drop for DeferredFinalizationGuard {
+    fn drop(&mut self) {
+        let Some(finalization) = self.0.take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move { finalization.finalize().await });
+            }
+            Err(error) => {
+                tracing::error!(%error, "stream finalization dropped outside a Tokio runtime")
+            }
+        }
+    }
+}
+
+fn is_streaming_response(response: &Response) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn add_route_headers(
+    mut response: Response,
+    upstream_id: Option<&str>,
+    model_name: Option<&str>,
+) -> Response {
+    if let Some(channel_id) = upstream_id {
+        response.headers_mut().insert(
+            "X-Channel-Id",
+            channel_id
+                .parse()
+                .unwrap_or_else(|_| HeaderValue::from_static("0")),
+        );
+    }
+    if let Some(model) = model_name {
+        response.headers_mut().insert(
+            "X-Model-Id",
+            model
+                .parse()
+                .unwrap_or_else(|_| HeaderValue::from_static("unknown")),
+        );
+    }
+    response
+}
+
+fn defer_streaming_finalization(
+    mut response: Response,
+    finalization: RequestFinalization,
+) -> Response {
+    let body = std::mem::replace(response.body_mut(), Body::empty());
+    let stream = futures::stream::unfold(
+        (
+            body.into_data_stream(),
+            DeferredFinalizationGuard(Some(finalization)),
+        ),
+        |(mut body, guard)| async move { body.next().await.map(|item| (item, (body, guard))) },
+    );
+    *response.body_mut() = Body::from_stream(stream);
+    response
+}
+
 #[derive(serde::Deserialize)]
 struct JwtClaims {
     sub: String,
@@ -1949,6 +2263,53 @@ async fn proxy_handler(
                 }
             });
         }
+    }
+
+    // 流式响应必须等响应体消费完成后再读取 Token、结算和写日志。
+    // 非流式请求继续走下面的原有同步收尾路径。
+    if is_streaming_response(&result.response) {
+        let ProxyResult {
+            response,
+            upstream_id,
+            final_status,
+            pricing_region,
+            shaper_outcome,
+            routing_decision,
+            sched_request_color,
+            error_type,
+            request_log_data,
+            ..
+        } = result;
+        let finalization = RequestFinalization {
+            state: state.clone(),
+            request_id,
+            path,
+            user_id,
+            user_token,
+            model_name,
+            is_batch_request,
+            is_priority_request,
+            video_duration_secs,
+            video_sample_count,
+            seedance_duration_secs,
+            seedance_resolution,
+            token_counter,
+            start_time,
+            upstream_id,
+            final_status,
+            pricing_region,
+            shaper_outcome,
+            routing_decision,
+            sched_request_color,
+            error_type,
+            request_log_data,
+        };
+        let response = add_route_headers(
+            response,
+            finalization.upstream_id.as_deref(),
+            finalization.model_name.as_deref(),
+        );
+        return defer_streaming_finalization(response, finalization);
     }
 
     // Get final unified token usage
@@ -4860,9 +5221,10 @@ async fn proxy_logic(
             "X-Rejected-By",
             HeaderValue::from_static(error.rejected_by()),
         );
-        response
-            .headers_mut()
-            .insert("Retry-After", HeaderValue::from_static("60"));
+        response.headers_mut().insert(
+            "Retry-After",
+            HeaderValue::from_static(if local_busy { "1" } else { "60" }),
+        );
         return ProxyResult {
             response,
             upstream_id: None,
@@ -4900,9 +5262,10 @@ async fn proxy_logic(
         response
             .headers_mut()
             .insert("X-Rejected-By", HeaderValue::from_static("scheduler"));
-        response
-            .headers_mut()
-            .insert("Retry-After", HeaderValue::from_static("60"));
+        response.headers_mut().insert(
+            "Retry-After",
+            HeaderValue::from_static(if local_busy { "1" } else { "60" }),
+        );
         return ProxyResult {
             response,
             upstream_id: None,

@@ -140,6 +140,24 @@ pub(super) trait ChatBackend {
         Box::pin(async move { deployment.await.map(|_| prepared) })
     }
 
+    /// 直接启动已经校验过的本地模型，不重新下载或重新解析。
+    fn restore_local_model(&self, prepared: PreparedModel) -> BackendFuture<PreparedModel> {
+        let model_path = prepared.local_path.clone();
+        let deployment = self.deploy_model_with_route(model_path);
+        Box::pin(async move {
+            let route_model_id = deployment.await?.ok_or_else(|| {
+                error(
+                    ErrorKind::InvalidResult,
+                    Operation::Initialize(PreparationStage::Reporting),
+                    "本地模型已启动，但没有返回有效的 Router 模型标识",
+                )
+            })?;
+            let mut prepared = prepared;
+            prepared.route_model_id = Some(route_model_id);
+            Ok(prepared)
+        })
+    }
+
     /// 查询本机目录身份及已保存部署任务的当前状态。
     fn restore_catalog_model(
         &self,
@@ -150,6 +168,15 @@ pub(super) trait ChatBackend {
                 ErrorKind::NotConnected,
                 Operation::Status,
                 "当前后端不支持恢复本机目录模型",
+            ))
+        })
+    }
+    fn stop_local_model(&self, _model_id: String) -> BackendFuture<()> {
+        Box::pin(async {
+            Err(error(
+                ErrorKind::NotConnected,
+                Operation::Status,
+                "当前后端不能停止本机模型",
             ))
         })
     }
@@ -288,6 +315,13 @@ impl Default for HttpBackend {
 }
 
 impl ChatBackend for HttpBackend {
+    fn stop_local_model(&self, model_id: String) -> BackendFuture<()> {
+        let client = self.hardware_client.clone();
+        Box::pin(async move {
+            let client = client?;
+            client.stop_local_model(&model_id).await
+        })
+    }
     fn search(&self, keyword: String) -> BackendFuture<Vec<ChatModel>> {
         self.local.search(keyword)
     }
@@ -430,6 +464,39 @@ impl ChatBackend for HttpBackend {
             }
             let mut prepared = prepared;
             prepared.route_model_id = Some(route_model_id);
+            Ok(prepared)
+        })
+    }
+
+    fn restore_local_model(&self, prepared: PreparedModel) -> BackendFuture<PreparedModel> {
+        let hardware_client = self.hardware_client.clone();
+        Box::pin(async move {
+            let client = hardware_client.map_err(|error| ChatError {
+                kind: error.kind,
+                operation: Operation::Initialize(PreparationStage::Deploying),
+                reason: error.reason,
+            })?;
+            let model_id = std::path::Path::new(&prepared.local_path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.trim().is_empty())
+                .ok_or_else(|| ChatError {
+                    kind: ErrorKind::InvalidParameter,
+                    operation: Operation::Initialize(PreparationStage::Deploying),
+                    reason: "已安装模型路径没有有效的模型 ID".into(),
+                })?
+                .to_string();
+            client.deploy_model(&prepared.local_path).await?;
+            let route_status = client.poll_deployment_route_status(&model_id).await?;
+            if route_status != "routable" {
+                return Err(ChatError {
+                    kind: ErrorKind::NotConnected,
+                    operation: Operation::Initialize(PreparationStage::HealthChecking),
+                    reason: format!("已安装模型已启动，但 Router 状态为 {route_status}"),
+                });
+            }
+            let mut prepared = prepared;
+            prepared.route_model_id = Some(model_id);
             Ok(prepared)
         })
     }

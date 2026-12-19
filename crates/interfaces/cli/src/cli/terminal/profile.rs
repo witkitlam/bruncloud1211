@@ -88,6 +88,21 @@ impl Profile {
         self.write_json("stop-request.json", value)
     }
 
+    pub(super) fn request_stop_before_start(&self) -> Result<()> {
+        self.request_stop(&ServiceIdentity {
+            instance_id: String::new(),
+            port: 0,
+        })
+    }
+
+    pub(super) fn clear_stop_request(&self) -> Result<()> {
+        match fs::remove_file(self.root.join("stop-request.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn selection(&self) -> Result<Option<Selection>> {
         read_json(&self.root.join("selection.json"))
     }

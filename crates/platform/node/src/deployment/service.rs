@@ -1369,6 +1369,11 @@ impl DeploymentService {
         );
         // 错过 tick 时用 Delay 策略：不补发、不连发，而是延后下一次 tick。
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut capacity_interval = tokio::time::interval_at(
+            Instant::now() + AVAILABLE_CAPACITY_POLL_INTERVAL,
+            AVAILABLE_CAPACITY_POLL_INTERVAL,
+        );
+        capacity_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // 容量探测放到后台，避免槽位端点的短暂抖动阻塞健康心跳。
         let mut capacity_probe = CapacityProbeHandle::default();
 
@@ -1411,6 +1416,19 @@ impl DeploymentService {
                     };
                     if let Err(error) = Self::publish_with_retry(inner.event_publisher.as_ref(), heartbeat).await {
                         tracing::warn!(%error, model_id, "runtime capacity update could not be published");
+                    }
+                    let period = capacity_poll_period(capacity);
+                    capacity_interval = tokio::time::interval_at(Instant::now() + period, period);
+                    capacity_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    continue;
+                }
+                _ = capacity_interval.tick() => {
+                    if capacity_probe.is_none() {
+                        let endpoint = plan.local_endpoint.clone();
+                        let model = model_id.clone();
+                        capacity_probe.replace(tokio::spawn(async move {
+                            query_runtime_capacity(&endpoint, &model).await
+                        }));
                     }
                     continue;
                 }
@@ -1514,15 +1532,6 @@ impl DeploymentService {
                     .await;
                 }
             };
-
-            // 探测在后台执行，避免槽位端点抖动阻塞健康心跳。
-            if capacity_probe.is_none() {
-                let endpoint = plan.local_endpoint.clone();
-                let model = model_id.clone();
-                capacity_probe.replace(tokio::spawn(async move {
-                    query_runtime_capacity(&endpoint, &model).await
-                }));
-            }
 
             if next_state != state {
                 // 状态变化先于心跳发布，确保异常节点先被隔离，恢复节点也不能
@@ -2017,6 +2026,17 @@ struct SlotRecord {
     is_processing: bool,
 }
 
+const AVAILABLE_CAPACITY_POLL_INTERVAL: Duration = Duration::from_secs(10);
+const BUSY_CAPACITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+fn capacity_poll_period(capacity: Option<DeploymentCapacity>) -> Duration {
+    if capacity.is_none_or(|snapshot| snapshot.free_slots == 0) {
+        BUSY_CAPACITY_POLL_INTERVAL
+    } else {
+        AVAILABLE_CAPACITY_POLL_INTERVAL
+    }
+}
+
 /// 后台容量探测句柄；监控循环退出时必须取消仍在等待的 HTTP 请求。
 #[derive(Default)]
 struct CapacityProbeHandle {
@@ -2046,6 +2066,10 @@ impl Drop for CapacityProbeHandle {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "service_capacity_tests.rs"]
+mod capacity_tests;
 
 /// 查询本地运行时的精确模型能力和槽位容量。
 async fn query_runtime_capacity(

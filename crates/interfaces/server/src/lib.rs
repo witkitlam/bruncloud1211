@@ -187,6 +187,12 @@ pub struct AppState {
     _deployment_owner_lock: Option<Arc<deployment_lifecycle::ServerOwnerLock>>,
 }
 
+type ServerSessionApp = (
+    Router,
+    Arc<node_deployment::NodeDeploymentState>,
+    Arc<OnceCell<DownloadManager>>,
+);
+
 /// 构建统一网关，将模型选择接口、管理 API 和可选 LiveView 挂到同一服务。
 ///
 /// # Examples
@@ -212,7 +218,7 @@ pub async fn create_app(
     jwt_secret: JwtSecret,
     internal_secret: InternalSecret,
 ) -> anyhow::Result<Router> {
-    create_app_for_session(
+    let (app, _, _) = create_app_for_session(
         db,
         enable_liveview,
         jwt_secret,
@@ -221,7 +227,8 @@ pub async fn create_app(
         Uuid::new_v4(),
         None,
     )
-    .await
+    .await?;
+    Ok(app)
 }
 
 // 创建应用的核心实现（允许注入 NodeRequestState，便于测试）
@@ -233,7 +240,7 @@ pub async fn create_app_with_node_request_state(
     internal_secret: InternalSecret,
     node_request_state: node_request::NodeRequestState,
 ) -> anyhow::Result<Router> {
-    create_app_for_session(
+    let (app, _, _) = create_app_for_session(
         db,
         enable_liveview,
         jwt_secret,
@@ -242,7 +249,8 @@ pub async fn create_app_with_node_request_state(
         Uuid::new_v4(),
         None,
     )
-    .await
+    .await?;
+    Ok(app)
 }
 
 #[expect(
@@ -258,7 +266,7 @@ async fn create_app_for_session(
     node_request_state: node_request::NodeRequestState,
     deployment_session_id: Uuid,
     owner_lock: Option<Arc<deployment_lifecycle::ServerOwnerLock>>,
-) -> anyhow::Result<Router> {
+) -> anyhow::Result<ServerSessionApp> {
     // 创建系统监控服务
     let monitor = Arc::new(SystemMonitorService::new());
     // Auto collection is auxiliary to serving traffic. Keep startup available
@@ -368,6 +376,8 @@ async fn create_app_for_session(
 
     // 定义 x-request-id 头
     let x_request_id = HeaderName::from_static("x-request-id");
+    let node_deployment_lifecycle = state.node_deployment.clone();
+    let download_lifecycle = state.download_manager.clone();
 
     // 叠加各层中间件（注意 axum 中后叠加的先执行，即"洋葱模型"）
     let mut app = app
@@ -406,7 +416,7 @@ async fn create_app_for_session(
     }
 
     // 返回最终路由
-    Ok(app)
+    Ok((app, node_deployment_lifecycle, download_lifecycle))
 }
 
 /// 启动统一网关，并在同一生命周期内管理配置的本机路由挂载。
@@ -437,6 +447,29 @@ pub async fn start_server(host: &str, port: u16, enable_liveview: bool) -> anyho
     start_server_on_listener(listener, enable_liveview).await
 }
 
+/// 启动桌面客户端使用的本机服务，并在客户端完全退出时结束服务。
+///
+/// # 示例
+/// ```no_run
+/// # async fn example() -> anyhow::Result<()> {
+/// let (_shutdown, receiver) = tokio::sync::oneshot::channel();
+/// burncloud_server::start_desktop_server("127.0.0.1", 3000, receiver).await?;
+/// # Ok(()) }
+/// ```
+///
+/// # 注意
+/// 桌面入口必须在客户端退出时发送关闭信号，并等待本函数返回，确保本机子进程随服务生命周期结束。
+pub async fn start_desktop_server(
+    host: &str,
+    port: u16,
+    shutdown: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    node_test::validate_bind_host(host, node_test::enabled_from_env())?;
+    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    start_server_on_listener_inner(listener, false, false, Some(shutdown)).await
+}
+
 /// 在调用方已经持有的监听端口上启动统一服务。
 ///
 /// # Examples
@@ -452,7 +485,7 @@ pub async fn start_server_on_listener(
     listener: tokio::net::TcpListener,
     enable_liveview: bool,
 ) -> anyhow::Result<()> {
-    start_server_on_listener_inner(listener, enable_liveview, false).await
+    start_server_on_listener_inner(listener, enable_liveview, false, None).await
 }
 
 /// 终端专用：只允许回环监听，不启用共享演示凭据。
@@ -462,7 +495,7 @@ pub async fn start_terminal_server_on_listener(
     if !listener.local_addr()?.ip().is_loopback() {
         anyhow::bail!("终端服务只能监听本机地址");
     }
-    start_server_on_listener_inner(listener, false, true).await
+    start_server_on_listener_inner(listener, false, true, None).await
 }
 
 #[expect(
@@ -473,6 +506,7 @@ async fn start_server_on_listener_inner(
     listener: tokio::net::TcpListener,
     enable_liveview: bool,
     terminal: bool,
+    shutdown: Option<oneshot::Receiver<()>>,
 ) -> anyhow::Result<()> {
     let attachments = local_routes::configured_attachments()?;
     let node_test_api_enabled = node_test::enabled_from_env();
@@ -525,7 +559,7 @@ async fn start_server_on_listener_inner(
     // 管理器和 HTTP 服务由同一个 select 生命周期持有，确保取消时关闭本地挂载准入。
     let manager = LocalRouteManager::new(db.clone(), attachments)?;
     let terminal_secret = internal_secret.clone();
-    let mut app = create_app_for_session(
+    let (mut app, node_deployment, download_lifecycle) = create_app_for_session(
         db,
         enable_liveview,
         jwt_secret,
@@ -573,12 +607,35 @@ async fn start_server_on_listener_inner(
     tracing::info!("- LLM API:   http://{addr}/v1/...");
 
     // 两个 future 由启动入口直接持有，退出/取消会回收首检，不遗留脱离的挂载任务。
-    tokio::select! {
-        result = async { axum::serve(listener, app).await } => result?,
-        result = manager.run() => result?,
-    }
-
-    Ok(())
+    let desktop_shutdown = async move {
+        if let Some(receiver) = shutdown {
+            if receiver.await.is_err() {
+                tracing::debug!("桌面客户端退出信号发送端已关闭");
+            }
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    let result = tokio::select! {
+        result = async { axum::serve(listener, app).await } => result.map_err(anyhow::Error::from),
+        result = manager.run() => result.map_err(anyhow::Error::from),
+        _ = desktop_shutdown => {
+            tracing::info!("桌面客户端退出，正在关闭本机服务");
+            Ok(())
+        },
+    };
+    let model_shutdown = node_deployment
+        .stop_all()
+        .await
+        .map_err(anyhow::Error::from);
+    let download_shutdown = match download_lifecycle.get() {
+        Some(download_manager) => download_manager
+            .shutdown()
+            .await
+            .map_err(anyhow::Error::from),
+        None => Ok(()),
+    };
+    result.and(model_shutdown).and(download_shutdown)
 }
 
 async fn terminal_access_guard(

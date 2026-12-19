@@ -1,6 +1,8 @@
-use burncloud_database::{create_default_database, Database, DatabaseError, Result};
+use burncloud_database::{DatabaseError, Result};
+mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
+use support::create_test_database;
 use tempfile::TempDir;
 
 /// Cross-platform compatibility and edge case tests
@@ -50,10 +52,10 @@ async fn test_cross_platform_path_generation() {
 fn validate_unix_path(path: &Path) {
     let path_str = path.to_string_lossy();
 
-    // Should contain Unix-specific path components
+    // macOS and Linux use different standard data roots, but share the application directory.
     assert!(
-        path_str.contains(".burncloud"),
-        "Unix path should contain .burncloud, got: {}",
+        path_str.contains("BurnCloud"),
+        "Unix path should contain BurnCloud, got: {}",
         path_str
     );
 
@@ -137,7 +139,7 @@ async fn test_file_system_permissions() {
     // Note: This test may not be able to fully test permission restrictions
     // in all environments, but it ensures graceful handling
 
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     match db_result {
         Ok(db) => {
@@ -184,7 +186,7 @@ async fn test_concurrent_directory_creation() {
     for i in 0..num_tasks {
         let handle = tokio::spawn(async move {
             println!("Task {} starting", i);
-            let result = Database::new().await;
+            let result = create_test_database().await;
             println!("Task {} completed", i);
             result
         });
@@ -223,67 +225,9 @@ async fn test_concurrent_directory_creation() {
 
 #[test]
 fn test_environment_variable_handling() {
-    // Test path resolution without mutating process-wide environment variables.
-    // Mutating USERPROFILE in a parallel test process can leak into another test and make
-    // Database::new() resolve an empty profile as a relative `AppData/...` path inside the
-    // repository. Keep the cases pure so database tests never create source-tree AppData files.
-
-    #[cfg(target_os = "windows")]
-    {
-        let missing_result = get_test_windows_default_path(None);
-        assert!(
-            missing_result.is_err(),
-            "Should fail when USERPROFILE is missing"
-        );
-
-        if let Err(DatabaseError::PathResolution(msg)) = missing_result {
-            assert!(
-                msg.contains("USERPROFILE"),
-                "Error should mention USERPROFILE: {}",
-                msg
-            );
-        }
-
-        let empty_result = get_test_windows_default_path(Some(""));
-        assert!(
-            empty_result.is_err(),
-            "Empty USERPROFILE must not resolve to a relative AppData path"
-        );
-
-        let relative_result = get_test_windows_default_path(Some("."));
-        assert!(
-            relative_result.is_err(),
-            "Relative USERPROFILE must not resolve inside the repository"
-        );
-
-        if let Ok(original) = std::env::var("USERPROFILE") {
-            let valid_result = get_test_windows_default_path(Some(&original));
-            assert!(
-                valid_result.is_ok(),
-                "A normal absolute USERPROFILE should resolve successfully"
-            );
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        // On Unix systems, test home directory resolution
-        let path_result = get_test_default_path();
-
-        match path_result {
-            Ok(path) => {
-                println!("✓ Unix path resolved: {}", path.display());
-                assert!(path.to_string_lossy().contains(".burncloud"));
-            }
-            Err(DatabaseError::PathResolution(msg)) => {
-                println!("Path resolution failed (acceptable): {}", msg);
-                assert!(msg.contains("Home directory") || msg.contains("not found"));
-            }
-            Err(e) => {
-                panic!("Unexpected error type: {}", e);
-            }
-        }
-    }
+    let path = get_test_default_path().expect("BurnCloud user data path resolves");
+    assert!(path.is_absolute());
+    assert!(path.ends_with("BurnCloud/data.db"));
 }
 
 #[tokio::test]
@@ -303,7 +247,7 @@ async fn test_database_file_corruption_recovery() {
         if fs::write(&test_db_path, corrupt_content).is_ok() {
             // Since new_with_path is removed, test corruption recovery with default database
             // We'll test that default database creation can handle various scenarios
-            let db_result = Database::new().await;
+            let db_result = create_test_database().await;
 
             match db_result {
                 Ok(db) => {
@@ -347,46 +291,7 @@ async fn test_very_long_paths() {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn get_test_windows_default_path(user_profile: Option<&str>) -> Result<PathBuf> {
-    let user_profile = user_profile
-        .ok_or_else(|| DatabaseError::PathResolution("USERPROFILE not found".to_string()))?;
-
-    if user_profile.trim().is_empty() {
-        return Err(DatabaseError::PathResolution(
-            "USERPROFILE is empty".to_string(),
-        ));
-    }
-
-    let profile_path = PathBuf::from(user_profile);
-    if !profile_path.is_absolute() {
-        return Err(DatabaseError::PathResolution(format!(
-            "USERPROFILE must be absolute: {}",
-            profile_path.display()
-        )));
-    }
-
-    Ok(profile_path
-        .join("AppData")
-        .join("Local")
-        .join("BurnCloud")
-        .join("data.db"))
-}
-
 // Helper function for tests
 fn get_test_default_path() -> Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let user_profile = std::env::var("USERPROFILE").ok();
-        get_test_windows_default_path(user_profile.as_deref())
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let db_dir = dirs::home_dir()
-            .ok_or_else(|| DatabaseError::PathResolution("Home directory not found".to_string()))?
-            .join(".burncloud");
-
-        Ok(db_dir.join("data.db"))
-    }
+    burncloud_database::get_default_database_path()
 }

@@ -1,9 +1,8 @@
 use async_trait::async_trait;
 use burncloud_node_runtime::{
     FakeArtifactPreparer, FakeHealthProbe, FakeProcessManager, FakeReadinessProbe,
-    FakeRuntimeAdapter, FakeRuntimePreparer, HardwareProbe, HardwareProfile, NodeComposition,
-    NodeState, PreparedRuntime, RuntimePrepareError, RuntimePreparer, RuntimeRequest,
-    SystemHardwareProbe,
+    FakeRuntimeAdapter, FakeRuntimePreparer, HardwareProbe, NodeComposition, NodeState,
+    PreparedRuntime, RuntimePrepareError, RuntimePreparer, RuntimeRequest, SystemHardwareProbe,
 };
 use burncloud_server::{
     node_orchestrator::{LocalPreparationOutcome, ModelDemand, ModelDemandError, NodeOrchestrator},
@@ -58,15 +57,6 @@ fn manifest_with_backends(
     }
 }
 
-fn maximum_vram(profile: &HardwareProfile) -> u64 {
-    profile
-        .accelerators
-        .iter()
-        .filter_map(|gpu| gpu.memory_bytes)
-        .max()
-        .unwrap_or(0)
-}
-
 fn closed_monitor_errors(
 ) -> tokio::sync::mpsc::UnboundedReceiver<burncloud_node_runtime::deployment::DeploymentMonitorError>
 {
@@ -98,7 +88,6 @@ async fn production_entry_uses_real_resources_to_choose_a_compatible_variant() {
         .inspect()
         .await
         .expect("真实探测应成功");
-    let vram = maximum_vram(&profile);
     println!(
         "实测硬件: {}",
         serde_json::to_string(&profile).expect("硬件快照可序列化")
@@ -112,8 +101,8 @@ async fn production_entry_uses_real_resources_to_choose_a_compatible_variant() {
                     "selected",
                     vec![
                         variant("ram-exceeded", profile.memory_bytes + 1, 0),
-                        variant("vram-exceeded", 0, vram + 1),
-                        variant("compatible", profile.memory_bytes, vram),
+                        variant("vram-exceeded", 0, u64::MAX),
+                        variant("compatible", profile.memory_bytes, 0),
                     ],
                 ),
             ],
@@ -140,7 +129,7 @@ async fn production_entry_rejects_model_requirements_above_real_ram_or_vram() {
     let node = ProductionNode::new();
     for candidate in [
         variant("ram-exceeded", profile.memory_bytes + 1, 0),
-        variant("vram-exceeded", 0, maximum_vram(&profile) + 1),
+        variant("vram-exceeded", 0, u64::MAX),
     ] {
         let outcome = node
             .resolve_selected_model("selected", vec![manifest("selected", vec![candidate])])

@@ -20,6 +20,10 @@ fn only_local_model_capacity_503_is_classified_as_local_busy() {
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
         Some(&local_busy)
     ));
+    assert!(
+        is_scheduler_busy(reqwest::StatusCode::SERVICE_UNAVAILABLE, Some(&local_busy)),
+        "本机满槽应进入有限重试路径"
+    );
     assert!(!is_local_model_busy(
         reqwest::StatusCode::SERVICE_UNAVAILABLE,
         Some(&scheduler_busy)
@@ -233,6 +237,60 @@ async fn sends_router_request_and_emits_only_real_sse_content() {
 }
 
 #[tokio::test]
+async fn short_message_uses_available_output_with_a_4096_token_context() {
+    use serde_json::json;
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("监听");
+    let address = listener.local_addr().expect("地址");
+    let (request_tx, request_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut budget_stream, _) = listener.accept().await.expect("预算请求");
+        let (budget_path, _) = read_test_json_request(&mut budget_stream).await;
+        assert!(budget_path.ends_with("/context-budget"));
+        write_test_response(
+            &mut budget_stream,
+            200,
+            "application/json",
+            &json!({"n_ctx":4096,"input_tokens":64}).to_string(),
+        )
+        .await;
+
+        let (mut inference_stream, _) = listener.accept().await.expect("推理请求");
+        let (path, payload) = read_test_json_request(&mut inference_stream).await;
+        assert_eq!(path, "/v1/chat/completions");
+        request_tx.send(payload).expect("接收端仍在等待请求");
+        write_test_response(
+            &mut inference_stream,
+            200,
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"真实回答\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+    });
+
+    let base = format!("http://{address}");
+    let catalog = CatalogClient::new(&base, std::time::Duration::from_secs(2)).expect("目录客户端");
+    let result = generate_with_client_and_policy(
+        &Client::new(),
+        &Url::parse(&base).expect("Router 地址"),
+        valid_request(),
+        "sk-test",
+        Box::new(|_| {}),
+        super::INFERENCE_TIMEOUTS,
+        super::SCHEDULER_RETRY_SETTINGS,
+        Some(&catalog),
+    )
+    .await;
+
+    assert!(result.is_ok(), "4096 上下文中的短消息应能生成：{result:?}");
+    let payload = request_rx.await.expect("推理请求记录");
+    assert_eq!(payload["max_tokens"], 3520);
+    assert!(payload["max_tokens"].as_u64().expect("回复上限") <= 4096 - 64 - 512);
+    server.await.expect("服务端任务");
+}
+
+#[tokio::test]
 #[allow(
     clippy::too_many_lines,
     reason = "集成测试需在一个真实 HTTP 会话中验证摘要、预算和最终生成顺序"
@@ -301,7 +359,7 @@ async fn oversized_history_is_summarized_before_the_user_request_is_sent() {
                 } else {
                     700
                 };
-                json!({"n_ctx":8192,"input_tokens":input_tokens}).to_string()
+                json!({"n_ctx":4096,"input_tokens":input_tokens}).to_string()
             } else {
                 let content = if payload["max_tokens"] == 1024 {
                     "内部摘要"
@@ -400,7 +458,7 @@ async fn oversized_history_is_summarized_before_the_user_request_is_sent() {
         .as_str()
         .unwrap()
         .contains("旧问题一"));
-    assert_eq!(router_requests[1]["max_tokens"], 4096);
+    assert_eq!(router_requests[1]["max_tokens"], 2884);
     assert_eq!(router_requests[1]["messages"].as_array().unwrap().len(), 3);
     assert_eq!(router_requests[1]["messages"][0]["role"], "system");
     assert!(router_requests[1]["messages"][0]["content"]
@@ -452,7 +510,7 @@ async fn failed_history_summary_falls_back_to_recent_complete_turns() {
                 (
                     200,
                     "application/json",
-                    json!({"n_ctx":8192,"input_tokens":input_tokens}).to_string(),
+                    json!({"n_ctx":4096,"input_tokens":input_tokens}).to_string(),
                 )
             } else if payload["max_tokens"] == 1024 {
                 (
@@ -516,7 +574,7 @@ async fn failed_history_summary_falls_back_to_recent_complete_turns() {
     let captured = result_rx.await.expect("请求记录");
     let final_request = captured
         .iter()
-        .find(|(path, payload)| path == "/v1/chat/completions" && payload["max_tokens"] == 4096)
+        .find(|(path, payload)| path == "/v1/chat/completions" && payload["max_tokens"] == 3484)
         .map(|(_, payload)| payload)
         .expect("最终对话请求");
     assert_eq!(final_request["messages"].as_array().expect("消息").len(), 2);
@@ -547,7 +605,7 @@ async fn oversized_current_question_is_not_sent_to_the_chat_endpoint() {
             let (mut stream, _) = listener.accept().await.expect("预算请求");
             let (path, _) = read_test_json_request(&mut stream).await;
             paths.push(path);
-            let body = json!({"n_ctx":8192,"input_tokens":5000}).to_string();
+            let body = json!({"n_ctx":4096,"input_tokens":5000}).to_string();
             write_test_response(&mut stream, 200, "application/json", &body).await;
         }
         result_tx.send(paths).expect("接收端仍在等待记录");
@@ -1310,6 +1368,21 @@ fn http_error_summary_omits_unapproved_diagnostic_values() {
 
 #[tokio::test]
 async fn scheduler_busy_retries_after_the_server_delay_before_any_content() {
+    retry_after_busy_response(
+        r#"{"error":{"message":"internal secret","type":"service_unavailable","code":"no_available_channels","rejected_by":"scheduler"}}"#,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_capacity_busy_retries_before_showing_a_failed_turn() {
+    retry_after_busy_response(
+        r#"{"error":{"message":"internal secret","type":"service_unavailable","code":"local_model_busy","rejected_by":"scheduler"}}"#,
+    )
+    .await;
+}
+
+async fn retry_after_busy_response(first_error_body: &'static str) {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -1328,7 +1401,7 @@ async fn scheduler_busy_retries_after_the_server_delay_before_any_content() {
         for attempt in 0..2 {
             let (mut stream, _) = timeout(Duration::from_millis(500), listener.accept())
                 .await
-                .expect("调度器繁忙后应自动重试")
+                .expect("繁忙响应后应按 Retry-After 自动重试")
                 .expect("监听请求");
             server_requests.fetch_add(1, Ordering::SeqCst);
             let mut request = Vec::new();
@@ -1339,10 +1412,9 @@ async fn scheduler_busy_retries_after_the_server_delay_before_any_content() {
                 request.extend_from_slice(&chunk[..count]);
             }
             if attempt == 0 {
-                let body = r#"{"error":{"message":"internal secret","type":"service_unavailable","code":"no_available_channels","rejected_by":"scheduler"}}"#;
                 let response = format!(
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(), body
+                    first_error_body.len(), first_error_body
                 );
                 stream
                     .write_all(response.as_bytes())

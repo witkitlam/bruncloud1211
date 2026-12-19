@@ -264,6 +264,13 @@ path = "crates/interfaces/cli/tests/terminal_entry.rs"
 debug = 0
 incremental = false
 
+# 本地调试也需要完整校验数 GB 的模型，单独优化摘要计算。
+[profile.dev.package."sha2@0.10.9"]
+opt-level = 3
+
+[profile.dev.package."digest@0.10.7"]
+opt-level = 3
+
 [profile.test]
 debug = 0
 incremental = false

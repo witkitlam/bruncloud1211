@@ -9,10 +9,10 @@ use std::ptr;
 #[cfg(windows)]
 use winapi::um::fileapi::GetDiskFreeSpaceExW;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 use std::fs;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn normalize_unix_unsigned<T>(value: T) -> u64
 where
     u64: From<T>,
@@ -35,7 +35,11 @@ impl DiskCollector {
         {
             self.collect_all_windows().await
         }
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
+        {
+            self.collect_all_macos().await
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             self.collect_all_unix().await
         }
@@ -94,7 +98,28 @@ impl DiskCollector {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    async fn collect_all_macos(&self) -> Result<Vec<DiskInfo>, MonitorError> {
+        let disks = sysinfo::Disks::new_with_refreshed_list();
+        Ok(disks
+            .list()
+            .iter()
+            .map(|disk| {
+                let total = disk.total_space();
+                let available = disk.available_space().min(total);
+                let used = total.saturating_sub(available);
+                DiskInfo {
+                    total,
+                    used,
+                    available,
+                    usage_percent: super::usage_percent(used, total),
+                    mount_point: disk.mount_point().to_string_lossy().into_owned(),
+                }
+            })
+            .collect())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     async fn collect_all_unix(&self) -> Result<Vec<DiskInfo>, MonitorError> {
         let mounts_content = fs::read_to_string("/proc/mounts").map_err(|e| {
             MonitorError::CollectionFailed(format!("Failed to read /proc/mounts: {}", e))
@@ -120,7 +145,7 @@ impl DiskCollector {
         Ok(disks)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     async fn get_disk_info_unix(&self, mount_point: &str) -> Result<DiskInfo, MonitorError> {
         use std::ffi::CString;
         use std::mem;
@@ -165,7 +190,7 @@ impl DiskCollector {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn is_local_filesystem(&self, fs_type: &str) -> bool {
         matches!(
             fs_type,
@@ -185,7 +210,7 @@ impl DiskCollector {
         )
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn is_valid_mount_point(&self, mount_point: &str) -> bool {
         // 排除特殊的挂载点
         !mount_point.starts_with("/proc")

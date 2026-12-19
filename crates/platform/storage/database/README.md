@@ -1,144 +1,48 @@
 # BurnCloud Database
 
-Core database abstractions and SQLite implementation for BurnCloud AI management system.
+BurnCloud's shared database crate. Application code uses a file-backed SQLite database by default and can pass an explicit database URL for isolated tests or a managed deployment.
 
-## Features
+## Default user data path
 
-- SQLite database support using sqlx
-- Async/await API
-- Connection pooling
-- Error handling with detailed error types
-- Both file-based and in-memory database support
+| Operating system | Database file |
+|---|---|
+| macOS | `~/Library/Application Support/BurnCloud/data.db` |
+| Windows | `%LOCALAPPDATA%/BurnCloud/data.db` |
+| Linux | `~/.local/share/BurnCloud/data.db` |
 
-## Usage
+The containing BurnCloud directory is created with owner-only permissions on Unix. The GUI database is separate from the terminal profile database at `BurnCloud/terminal/terminal.sqlite`; those databases are not merged.
 
-Add this to your `Cargo.toml`:
+On macOS and Linux, first startup can copy the previous `~/.burncloud/data.db` into the new standard location when the destination does not exist. It uses SQLite's online backup operation, verifies the destination, retains the original file, and never replaces an existing destination. A failed or corrupt backup stops startup instead of silently opening an empty database.
 
-```toml
-[dependencies]
-burncloud-database = "0.1.0"
-```
+The model files remain under the same BurnCloud data root:
 
-### Basic Usage
+- `models/` for verified model artifacts;
+- `runtimes/` for managed inference runtimes;
+- `logs/` for BurnCloud's rotating application logs;
+- `terminal/` for terminal profile, history, and its independent database;
+- `archive/` for retained history and recovered test data.
 
-```rust
-use burncloud_database::{create_database, Result};
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Create a database
-    let mut db = create_database("./my_database.db").await?;
-
-    // Create a table
-    db.execute_query(
-        "CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE
-        )"
-    ).await?;
-
-    // Insert data
-    db.execute_query(
-        "INSERT INTO users (name, email) VALUES ('John Doe', 'john@example.com')"
-    ).await?;
-
-    // Query data
-    let users: Vec<(i64, String, String)> = db.fetch_all(
-        "SELECT id, name, email FROM users"
-    ).await?;
-
-    for (id, name, email) in users {
-        println!("User {}: {} ({})", id, name, email);
-    }
-
-    // Close the database
-    db.close().await?;
-    Ok(())
-}
-```
-
-### In-Memory Database
+## Application usage
 
 ```rust
-use burncloud_database::{create_in_memory_database, Result};
+use burncloud_database::{create_default_database, Database};
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut db = create_in_memory_database().await?;
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let db = Database::new().await?;
+db.execute_query("SELECT 1").await?;
+db.close().await?;
 
-    // Use the database same as file-based database
-    // The database will be destroyed when the connection is closed
-
-    db.close().await?;
-    Ok(())
-}
+let db = create_default_database().await?;
+db.close().await?;
+# Ok(())
+# }
 ```
 
-### Direct Database Control
+Use `create_database_with_url` with a unique temporary SQLite URL in tests. Tests must not call the default factory against a developer's user database.
 
-```rust
-use burncloud_database::{Database, Result};
+## Safety and migration
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let mut db = Database::new("./my_database.db");
-    db.initialize().await?;
-
-    // Use the database...
-
-    db.close().await?;
-    Ok(())
-}
-```
-
-## API Reference
-
-### Database
-
-The main database struct that provides all database operations.
-
-#### Methods
-
-- `new(path)` - Create a new database instance with file path
-- `new_in_memory()` - Create a new in-memory database instance
-- `initialize()` - Initialize the database connection
-- `connection()` - Get the database connection
-- `execute_query(query)` - Execute a SQL query
-- `fetch_one<T>(query)` - Fetch a single row
-- `fetch_all<T>(query)` - Fetch all rows
-- `fetch_optional<T>(query)` - Fetch optional row
-- `close()` - Close the database connection
-
-### Convenience Functions
-
-- `create_database(path)` - Create and initialize a file-based database
-- `create_in_memory_database()` - Create and initialize an in-memory database
-
-## Error Handling
-
-The library provides comprehensive error handling through the `DatabaseError` enum:
-
-- `Connection` - Database connection errors
-- `Migration` - Database migration errors
-- `Query` - SQL query errors
-- `Serialization` - JSON serialization errors
-- `NotInitialized` - Database not initialized
-- `Io` - IO errors
-
-## Examples
-
-Run the basic usage example:
-
-```bash
-cargo run --example basic_usage
-```
-
-## License
-
-This project is licensed under either of
-
-- Apache License, Version 2.0
-- MIT License
-
-at your option.
+- `BURNCLOUD_DATABASE_URL` remains available for explicitly managed deployments and isolated test processes.
+- The normal GUI removes database/test overrides and uses the platform's BurnCloud user data directory.
+- `BURNCLOUD_FRESH_DB=1` is a development/test override only; the desktop GUI clears it so it cannot erase a user's database.
+- The database layer never removes or renames the legacy source. Any later archival or cleanup must be a separate, verified data-management step.

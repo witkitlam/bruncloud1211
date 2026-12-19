@@ -55,15 +55,9 @@ impl TestClient {
         let status = resp.status();
 
         let body_text = resp.text().await.unwrap_or_default();
-        println!("TestClient: Response Body: '{}'", body_text);
 
         if !status.is_success() {
-            ensure!(
-                false,
-                "Request failed with status: {} | Body: {}",
-                status,
-                body_text
-            );
+            ensure!(false, "Request failed with status: {}", status);
         }
 
         let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
@@ -80,12 +74,7 @@ impl TestClient {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            ensure!(
-                false,
-                "Request failed with status: {} | Body: {}",
-                status,
-                body_text
-            );
+            ensure!(false, "Request failed with status: {}", status);
         }
         let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
         Ok(json)
@@ -123,7 +112,7 @@ impl TestClient {
         let status = resp.status();
         let body_text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
-            ensure!(false, "Delete failed: {} | {}", status, body_text);
+            ensure!(false, "Delete failed: {}", status);
         }
         let json: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
         Ok(json)

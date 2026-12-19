@@ -4,9 +4,11 @@
     clippy::unnecessary_unwrap,
     reason = "Test-only file: the assertions and unwraps are the test."
 )]
-use burncloud_database::{create_default_database, Database, DatabaseError, Result};
+use burncloud_database::{DatabaseError, Result};
+mod support;
 use std::fs;
 use std::path::PathBuf;
+use support::create_test_database;
 
 /// Integration tests for the default database location feature
 /// These tests focus on functional validation and real-world scenarios
@@ -14,7 +16,7 @@ use std::path::PathBuf;
 #[tokio::test]
 async fn test_create_default_database_end_to_end() {
     // Test the complete end-to-end workflow of creating a default database
-    let result = create_default_database().await;
+    let result = create_test_database().await;
 
     match result {
         Ok(db) => {
@@ -92,7 +94,7 @@ async fn test_database_initialization_patterns() {
     // Test different database initialization patterns (since new_with_path is removed)
 
     // Test Database::new() - should create and initialize with default path
-    let db_initialized_result = Database::new().await;
+    let db_initialized_result = create_test_database().await;
     match db_initialized_result {
         Ok(db) => {
             // Should be initialized and functional
@@ -114,7 +116,7 @@ async fn test_database_initialization_patterns() {
     }
 
     // Test create_default_database() convenience function
-    let convenience_result = create_default_database().await;
+    let convenience_result = create_test_database().await;
     match convenience_result {
         Ok(db) => {
             let query_result = db.execute_query("SELECT 1 as test").await;
@@ -152,10 +154,10 @@ async fn test_platform_specific_paths() {
                     path_str
                 );
             } else {
-                // Linux/Unix should use ~/.burncloud
+                // macOS and Linux use their standard per-user data roots.
                 assert!(
-                    path_str.contains(".burncloud"),
-                    "Linux path should contain .burncloud, got: {}",
+                    path_str.contains("BurnCloud"),
+                    "User data path should contain BurnCloud, got: {}",
                     path_str
                 );
             }
@@ -174,7 +176,7 @@ async fn test_platform_specific_paths() {
 #[tokio::test]
 async fn test_directory_creation_and_permissions() {
     // Test that directories are created properly with correct permissions
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
 
     match db_result {
         Ok(db) => {
@@ -212,8 +214,8 @@ async fn test_directory_creation_and_permissions() {
 #[tokio::test]
 async fn test_multiple_database_instances() {
     // Test that multiple default database instances can coexist
-    let db1_result = Database::new().await;
-    let db2_result = Database::new().await;
+    let db1_result = create_test_database().await;
+    let db2_result = create_test_database().await;
 
     match (db1_result, db2_result) {
         (Ok(db1), Ok(db2)) => {
@@ -240,7 +242,7 @@ async fn test_database_persistence() {
     let test_value = "persistent_test_data";
 
     // Create first database instance and insert data
-    let db1_result = Database::new().await;
+    let db1_result = create_test_database().await;
     if let Ok(db1) = db1_result {
         let create_result = db1
             .execute_query(
@@ -260,7 +262,7 @@ async fn test_database_persistence() {
                 db1.close().await.ok();
 
                 // Create second database instance and verify data exists
-                let db2_result = Database::new().await;
+                let db2_result = create_test_database().await;
                 if let Ok(db2) = db2_result {
                     #[derive(sqlx::FromRow)]
                     struct PersistenceRow {
@@ -292,7 +294,7 @@ async fn test_backward_compatibility() {
     // Since new_with_path is removed, test with default database patterns
 
     // Test default database creation
-    let default_db_result = Database::new().await;
+    let default_db_result = create_test_database().await;
     if let Ok(default_db) = default_db_result {
         let query_result = default_db.execute_query("SELECT 1 as test").await;
         assert!(
@@ -303,8 +305,8 @@ async fn test_backward_compatibility() {
     }
 
     // Test that multiple database instances work independently
-    let db1_result = Database::new().await;
-    let db2_result = create_default_database().await;
+    let db1_result = create_test_database().await;
+    let db2_result = create_test_database().await;
 
     match (db1_result, db2_result) {
         (Ok(db1), Ok(db2)) => {
@@ -324,32 +326,6 @@ async fn test_backward_compatibility() {
 #[test]
 fn test_error_handling_scenarios() {
     // Test various error scenarios without actually creating databases
-
-    // Test path resolution with missing environment variables
-    #[cfg(target_os = "windows")]
-    {
-        // Temporarily remove USERPROFILE if possible (in a controlled way)
-        let original_userprofile = std::env::var("USERPROFILE").ok();
-        std::env::remove_var("USERPROFILE");
-
-        let path_result = get_test_default_path();
-        assert!(
-            path_result.is_err(),
-            "Should fail when USERPROFILE is missing"
-        );
-
-        if let Err(DatabaseError::PathResolution(msg)) = path_result {
-            assert!(
-                msg.contains("USERPROFILE"),
-                "Error should mention USERPROFILE"
-            );
-        }
-
-        // Restore original value
-        if let Some(original) = original_userprofile {
-            std::env::set_var("USERPROFILE", original);
-        }
-    }
 
     // Test API consistency without using async operations in a sync test
     // We'll just verify that the path resolution logic works correctly
@@ -373,7 +349,7 @@ async fn test_api_consistency() {
     // Test that all database creation APIs follow consistent patterns
 
     // Test default path database (main API now)
-    let default_db_result = Database::new().await;
+    let default_db_result = create_test_database().await;
     match default_db_result {
         Ok(default_db) => {
             // Should be initialized and functional
@@ -386,7 +362,7 @@ async fn test_api_consistency() {
     }
 
     // Test convenience function for consistency
-    let convenience_result = create_default_database().await;
+    let convenience_result = create_test_database().await;
     match convenience_result {
         Ok(default_db) => {
             println!("✓ Convenience function works consistently");
@@ -401,18 +377,5 @@ async fn test_api_consistency() {
 // Helper function to get the default path for testing
 // This replicates the internal logic for testing purposes
 fn get_test_default_path() -> Result<PathBuf> {
-    let db_dir = if cfg!(target_os = "windows") {
-        let user_profile = std::env::var("USERPROFILE")
-            .map_err(|e| DatabaseError::PathResolution(format!("USERPROFILE not found: {}", e)))?;
-        PathBuf::from(user_profile)
-            .join("AppData")
-            .join("Local")
-            .join("BurnCloud")
-    } else {
-        dirs::home_dir()
-            .ok_or_else(|| DatabaseError::PathResolution("Home directory not found".to_string()))?
-            .join(".burncloud")
-    };
-
-    Ok(db_dir.join("data.db"))
+    burncloud_database::get_default_database_path()
 }

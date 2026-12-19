@@ -677,6 +677,7 @@ async fn full_local_model_returns_busy_without_queue_and_recovers_after_release(
 
     let busy = chat(fixture.state.clone(), "busy:slots", "/v1/chat/completions").await;
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["Retry-After"], "1");
     let body: serde_json::Value =
         serde_json::from_slice(&busy.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(body["error"]["code"], "local_model_busy");
@@ -742,6 +743,49 @@ async fn streaming_holds_slot_until_eof_or_cancel_on_both_send_paths() {
         stop(server).await;
         fixture.close().await;
     }
+}
+
+#[tokio::test]
+async fn streaming_billing_waits_until_response_body_is_consumed() {
+    let model = "stream:billing";
+    let mut fixture = Fixture::new(model).await;
+    let (url, server) = upstream(Router::new().fallback(axum::routing::post(|| async {
+        let chunks = [
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".as_slice(),
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n\n".as_slice(),
+            b"data: [DONE]\n\n".as_slice(),
+        ];
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(futures::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk))),
+            )))
+            .unwrap()
+    })))
+    .await;
+    fixture.attach(model, &url).await;
+
+    let response = streaming_chat(fixture.state.clone(), model, "/v1/chat/completions").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(fixture.logs.try_recv().is_err());
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(body
+        .windows(b"hello".len())
+        .any(|window| window == b"hello"));
+
+    let log = tokio::time::timeout(std::time::Duration::from_secs(2), fixture.logs.recv())
+        .await
+        .expect("流式响应结束后应写入 Router 日志")
+        .expect("Router 日志通道应保持打开");
+    assert_eq!(log.prompt_tokens, 2);
+    assert_eq!(log.completion_tokens, 3);
+    assert!(log.cost > 0);
+
+    stop(server).await;
+    fixture.close().await;
 }
 
 #[tokio::test]

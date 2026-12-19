@@ -2,7 +2,8 @@
 use anyhow::Context;
 use anyhow::Result;
 use std::env;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 mod cli;
 
@@ -27,11 +28,17 @@ fn main() -> Result<()> {
         return run_async_cli(&args[1..]);
     }
 
-    // Load .env file if present
-    dotenvy::dotenv().ok();
+    // Load only BurnCloud's private user-data configuration, never a project/current-directory dotenv.
+    load_runtime_env()?;
 
     // Generate and persist required secrets on first local startup.
-    ensure_runtime_secrets();
+    ensure_runtime_secrets()?;
+    configure_default_log_directory()?;
+
+    #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+    if args.len() == 1 {
+        configure_gui_data_directories(&burncloud_data_directory()?)?;
+    }
 
     // For CLI commands (not server/router), suppress INFO logs on stdout
     let is_server = args.len() >= 2 && matches!(args[1].as_str(), "server" | "router" | "client");
@@ -47,10 +54,12 @@ fn main() -> Result<()> {
             // Native desktop application (no args).
             #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
             {
+                crate::cli::configure_local_runtime_auth()
+                    .context("Failed to configure local model authentication")?;
                 let rt = tokio::runtime::Runtime::new()
                     .context("Failed to initialize the background server runtime")?;
-                // Start Server in background thread
-                std::thread::spawn(move || {
+                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+                let server_thread = std::thread::spawn(move || {
                     rt.block_on(async {
                         let host =
                             std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
@@ -60,13 +69,19 @@ fn main() -> Result<()> {
                             })
                             .parse()
                             .unwrap_or(burncloud_common::constants::DEFAULT_PORT);
-                        if let Err(e) = burncloud_server::start_server(&host, port, false).await {
-                            eprintln!("Server failed to start: {}", e);
-                        }
-                    });
+                        burncloud_server::start_desktop_server(&host, port, shutdown_rx).await
+                    })
                 });
-
-                burncloud_client::launch_gui_with_tray();
+                burncloud_client::launch_gui_with_tray_on_exit(move || {
+                    if shutdown_tx.send(()).is_err() {
+                        tracing::warn!("客户端退出时，本机服务已提前结束");
+                    }
+                    match server_thread.join() {
+                        Ok(Ok(())) => tracing::info!("本机服务及所属模型进程已关闭"),
+                        Ok(Err(error)) => tracing::error!(%error, "本机服务关闭失败"),
+                        Err(_) => tracing::error!("本机服务线程异常退出"),
+                    }
+                });
             }
 
             #[cfg(not(all(feature = "desktop", any(windows, target_os = "macos"))))]
@@ -98,6 +113,8 @@ fn main() -> Result<()> {
         }
         [] => {
             // 空参数数组 (理论上不应该发生)
+            crate::cli::configure_local_runtime_auth()
+                .context("Failed to configure local model authentication")?;
             crate::cli::commands::show_help();
         }
     }
@@ -121,36 +138,155 @@ fn is_valid_master_key_value(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Return the `.env` path used by `dotenvy` for this process.
-fn env_file_path() -> PathBuf {
-    env::current_dir()
-        .map(|dir| dir.join(".env"))
-        .unwrap_or_else(|_| PathBuf::from(".env"))
+const RUNTIME_SECRET_NAMES: [&str; 3] = ["MASTER_KEY", "JWT_SECRET", "BURNCLOUD_INTERNAL_SECRET"];
+
+fn burncloud_data_directory() -> Result<PathBuf> {
+    let directory = dirs::data_local_dir()
+        .ok_or_else(|| anyhow::anyhow!("无法解析 BurnCloud 用户数据目录"))?
+        .join("BurnCloud");
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory)
 }
 
-fn persisted_env_value(name: &str) -> Option<String> {
-    dotenvy::from_path_iter(env_file_path())
-        .ok()?
-        .filter_map(Result::ok)
-        .find_map(|(key, value)| (key == name && !value.trim().is_empty()).then_some(value))
+fn configure_gui_data_directories(root: &Path) -> Result<()> {
+    std::fs::create_dir_all(root)?;
+    for directory in [
+        root.join("logs"),
+        root.join("models"),
+        root.join("runtimes"),
+    ] {
+        std::fs::create_dir_all(&directory)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+    }
+
+    // Desktop GUI storage is fixed to the official user-data root. Test-only overrides must
+    // never leak into a normal launch and BURNCLOUD_FRESH_DB must not erase user data.
+    env::remove_var("BURNCLOUD_DATABASE_URL");
+    env::remove_var("BURNCLOUD_FRESH_DB");
+    env::set_var("LOG_DIR", root.join("logs"));
+    env::set_var("BURNCLOUD_MODEL_DATA_DIR", root.join("models"));
+    env::set_var("BURNCLOUD_RUNTIME_CACHE_DIR", root.join("runtimes"));
+    Ok(())
 }
 
-/// Replace or append a value in `.env`, then expose it to the current process.
-fn persist_env_value(name: &str, value: &str) {
-    let env_path = env_file_path();
+fn configure_default_log_directory() -> Result<()> {
+    if env::var_os("LOG_DIR").is_some() {
+        return Ok(());
+    }
+    let log_dir = burncloud_data_directory()?.join("logs");
+    std::fs::create_dir_all(&log_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    env::set_var("LOG_DIR", log_dir);
+    Ok(())
+}
+
+/// BurnCloud 私有运行配置固定保存在用户数据目录，不随工作目录变化。
+fn env_file_path() -> Result<PathBuf> {
+    Ok(burncloud_data_directory()?.join(".env"))
+}
+
+fn migrate_legacy_runtime_env(legacy_path: &Path, destination: &Path) -> Result<()> {
+    if destination.exists() {
+        return Ok(());
+    }
+    if !legacy_path.is_file() {
+        return Ok(());
+    }
+    let mut values = Vec::new();
+    for entry in dotenvy::from_path_iter(legacy_path)? {
+        let (key, value) = entry?;
+        if RUNTIME_SECRET_NAMES.contains(&key.as_str()) && !value.trim().is_empty() {
+            values.push((key, value));
+        }
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(destination)?;
+    for (key, value) in values {
+        writeln!(file, "{key}={value}")?;
+    }
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(legacy_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn load_runtime_env() -> Result<()> {
+    let path = env_file_path()?;
+    if let Some(legacy_path) = dirs::home_dir().map(|home| home.join(".env")) {
+        migrate_legacy_runtime_env(&legacy_path, &path)?;
+    }
+    if path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        dotenvy::from_path(path)?;
+    }
+    Ok(())
+}
+
+fn persisted_env_value(name: &str) -> Result<Option<String>> {
+    let path = env_file_path()?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    for entry in dotenvy::from_path_iter(path)? {
+        let (key, value) = entry?;
+        if key == name && !value.trim().is_empty() {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+/// Replace or append a value in the private BurnCloud config before exposing it to this process.
+fn persist_env_value(name: &str, value: &str) -> Result<()> {
+    let env_path = env_file_path()?;
     let line = format!("{name}={value}");
     let prefix = format!("{name}=");
     let content = if env_path.exists() {
-        let existing = std::fs::read_to_string(&env_path).unwrap_or_default();
+        let existing = std::fs::read_to_string(&env_path)?;
         let mut found = false;
         let lines: String = existing
             .lines()
-            .map(|l| {
-                if l.starts_with(&prefix) {
+            .map(|existing_line| {
+                if existing_line.starts_with(&prefix) {
                     found = true;
                     line.clone()
                 } else {
-                    l.to_string()
+                    existing_line.to_string()
                 }
             })
             .collect::<Vec<_>>()
@@ -164,12 +300,24 @@ fn persist_env_value(name: &str, value: &str) {
         line + "\n"
     };
 
-    match std::fs::write(&env_path, content) {
-        Ok(_) => eprintln!("Generated {name} in {}", env_path.display()),
-        Err(e) => eprintln!("Warning: failed to write .env: {e}"),
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&env_path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600))?;
     }
 
     env::set_var(name, value);
+    Ok(())
 }
 
 fn random_secret() -> String {
@@ -178,14 +326,14 @@ fn random_secret() -> String {
 }
 
 /// Ensure all required runtime secrets exist and remain stable across restarts.
-fn ensure_runtime_secrets() {
+fn ensure_runtime_secrets() -> Result<()> {
     if !is_valid_master_key() {
         if let Some(value) =
-            persisted_env_value("MASTER_KEY").filter(|value| is_valid_master_key_value(value))
+            persisted_env_value("MASTER_KEY")?.filter(|value| is_valid_master_key_value(value))
         {
             env::set_var("MASTER_KEY", value);
         } else {
-            persist_env_value("MASTER_KEY", &random_secret());
+            persist_env_value("MASTER_KEY", &random_secret())?;
         }
     }
 
@@ -194,17 +342,20 @@ fn ensure_runtime_secrets() {
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false);
         if !is_present {
-            if let Some(value) = persisted_env_value(name) {
+            if let Some(value) = persisted_env_value(name)? {
                 env::set_var(name, value);
             } else {
-                persist_env_value(name, &random_secret());
+                persist_env_value(name, &random_secret())?;
             }
         }
     }
+    Ok(())
 }
 
 #[tokio::main]
 async fn run_async_server() -> Result<()> {
+    crate::cli::configure_local_runtime_auth()
+        .context("Failed to configure local model authentication")?;
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| burncloud_common::constants::DEFAULT_PORT.to_string())
@@ -217,3 +368,7 @@ async fn run_async_server() -> Result<()> {
 async fn run_async_cli(args: &[String]) -> Result<()> {
     crate::cli::commands::handle_command(args).await
 }
+
+#[cfg(test)]
+#[path = "main_tests.rs"]
+mod tests;

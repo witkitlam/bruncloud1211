@@ -12,6 +12,17 @@ use mockito::Matcher;
 use serde_json::json;
 use url::Url;
 
+struct RestoreModelDataDirectory(Option<std::ffi::OsString>);
+
+impl Drop for RestoreModelDataDirectory {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+            None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+        }
+    }
+}
+
 async fn test_database(
     directory: &Path,
 ) -> Result<
@@ -49,7 +60,7 @@ fn test_manager(
         start_lock: tokio::sync::Mutex::new(()),
         task_lock: Arc::new(tokio::sync::Mutex::new(())),
         cancellation: Default::default(),
-        monitor: None,
+        monitor: tokio::sync::Mutex::new(None),
     })
 }
 
@@ -298,7 +309,12 @@ async fn verification_failure_cannot_overwrite_or_be_overwritten() -> Result<(),
 #[tokio::test]
 async fn successful_waiter_reloads_snapshot_and_checks_final_file() -> Result<(), Box<dyn Error>> {
     let temp = tempfile::tempdir()?;
-    let directory = temp.path().canonicalize()?;
+    let model_root = temp.path().join("models");
+    tokio::fs::create_dir_all(&model_root).await?;
+    let previous = std::env::var_os("BURNCLOUD_MODEL_DATA_DIR");
+    let _restore = RestoreModelDataDirectory(previous);
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &model_root);
+    let directory = model_root.canonicalize()?;
     let (_database, store) = test_database(temp.path()).await?;
     let manager = Arc::new(test_manager(
         store,

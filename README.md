@@ -99,7 +99,7 @@ Current defaults in source:
 |---|---|
 | `HOST` | `127.0.0.1` |
 | `PORT` | `3000` |
-| `BURNCLOUD_NODE_MODEL_SLOTS` | `3` |
+| `BURNCLOUD_NODE_MODEL_SLOTS` | `2` slot upper limit; dynamically reduced by available memory (hard cap `3`) |
 | `BURNCLOUD_LOCAL_ROUTE_MAX_CONCURRENCY` | `3` |
 
 Other configuration is environment-driven; use `.env.example` and current source as the reference rather than copying values from old docs.
@@ -114,7 +114,7 @@ Other configuration is environment-driven; use `.env.example` and current source
 
 Other unmatched data-plane requests enter `proxy_handler()` through the router fallback. For example, `POST /v1/chat/completions` reaches the data plane through this fallback rather than a dedicated Axum Chat handler registration.
 
-A request requires valid runtime configuration such as credentials/tokens and usable upstream Channel configuration. Newly deployed local models default to three inference slots. When every slot for a healthy local model is occupied, the router immediately returns HTTP 503 with `error.code=local_model_busy`; it does not queue the request. Existing environment-variable overrides remain available.
+A request requires valid runtime configuration such as credentials/tokens and usable upstream Channel configuration. Newly deployed local models choose their inference-slot count from current available memory and the verified model-file size, with a system-memory reserve and a two-slot default ceiling (hard cap `3`). The Router admits requests using the runtime's current `/slots` report. A full local model returns HTTP 503 with `error.code=local_model_busy` and a short retry interval; the desktop client retries within its existing bounded retry limit instead of queueing requests on the server.
 
 ## Development and tests
 

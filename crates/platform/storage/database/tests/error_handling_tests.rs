@@ -4,8 +4,10 @@
     clippy::unnecessary_unwrap,
     reason = "Test-only file: the assertions and unwraps are the test."
 )]
-use burncloud_database::{create_default_database, Database, DatabaseError, Result};
+use burncloud_database::{DatabaseError, Result};
+mod support;
 use std::path::PathBuf;
+use support::create_test_database;
 
 /// Comprehensive error handling and edge case tests
 /// These tests ensure robust error handling and graceful degradation
@@ -41,7 +43,7 @@ async fn test_uninitialized_database_operations() {
     // that might fail to initialize in restricted environments
 
     // Test with default database that might fail in test environment
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
     match db_result {
         Ok(db) => {
             // If initialization succeeded, verify it works correctly
@@ -62,7 +64,7 @@ async fn test_uninitialized_database_operations() {
 #[tokio::test]
 async fn test_invalid_sql_operations() {
     // Test error handling for invalid SQL operations
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     if let Ok(db) = db_result {
         // Test invalid SQL syntax
@@ -105,7 +107,7 @@ async fn test_invalid_sql_operations() {
 #[tokio::test]
 async fn test_connection_pool_exhaustion() {
     // Test behavior when connection pool is exhausted
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
 
     if let Ok(db) = db_result {
         // Spawn many concurrent operations to potentially exhaust the pool
@@ -160,7 +162,7 @@ async fn test_database_close_scenarios() {
     // Test various database closing scenarios
 
     // Test closing initialized database (default path)
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
     if let Ok(db) = db_result {
         let close_result = db.close().await;
         assert!(
@@ -170,7 +172,7 @@ async fn test_database_close_scenarios() {
     }
 
     // Test with create_default_database
-    let db_result2 = Database::new().await;
+    let db_result2 = create_test_database().await;
     if let Ok(db) = db_result2 {
         let close_result = db.close().await;
         assert!(close_result.is_ok());
@@ -184,7 +186,7 @@ async fn test_malformed_database_paths() {
 
     // Try creating multiple default databases
     for i in 0..3 {
-        let db_result = Database::new().await;
+        let db_result = create_test_database().await;
         match db_result {
             Ok(db) => {
                 println!("✓ Default database creation {} succeeded", i);
@@ -208,7 +210,7 @@ async fn test_race_conditions_in_initialization() {
     for i in 0..num_concurrent {
         let handle = tokio::spawn(async move {
             println!("Task {} starting initialization", i);
-            let result = Database::new().await;
+            let result = create_test_database().await;
             println!("Task {} completed initialization", i);
             result
         });
@@ -299,7 +301,7 @@ async fn test_resource_cleanup_on_errors() {
     // Test that resources are properly cleaned up when errors occur
 
     // Test cleanup when database creation fails in test environment
-    let db_result = Database::new().await;
+    let db_result = create_test_database().await;
     match db_result {
         Ok(db) => {
             // If initialization succeeded, test error cleanup
@@ -321,7 +323,7 @@ async fn test_resource_cleanup_on_errors() {
     }
 
     // Test cleanup with create_default_database
-    let db_result = create_default_database().await;
+    let db_result = create_test_database().await;
     if let Ok(db) = db_result {
         // Perform an operation that should fail
         let _failed_operation = db.execute_query("INVALID SQL").await;
@@ -343,20 +345,5 @@ async fn test_resource_cleanup_on_errors() {
     reason = "kept as a path-resolution reference for the tests above"
 )]
 fn get_test_default_path() -> Result<PathBuf> {
-    use burncloud_database::DatabaseError;
-
-    let db_dir = if cfg!(target_os = "windows") {
-        let user_profile = std::env::var("USERPROFILE")
-            .map_err(|e| DatabaseError::PathResolution(format!("USERPROFILE not found: {}", e)))?;
-        PathBuf::from(user_profile)
-            .join("AppData")
-            .join("Local")
-            .join("BurnCloud")
-    } else {
-        dirs::home_dir()
-            .ok_or_else(|| DatabaseError::PathResolution("Home directory not found".to_string()))?
-            .join(".burncloud")
-    };
-
-    Ok(db_dir.join("data.db"))
+    burncloud_database::get_default_database_path()
 }

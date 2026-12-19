@@ -44,6 +44,38 @@ impl DeploymentStore {
         Self { db }
     }
 
+    /// 只允许恢复本机同一工件最近一次成功的部署，避免越过后续取消或失败记录。
+    pub(super) async fn restorable_task_id(
+        &self,
+        command: &DeploymentCommand,
+    ) -> Result<Option<String>, TaskError> {
+        let sql = adapt_sql(self.db.kind() == "postgres",
+            "SELECT task_id, status, cancel_requested FROM sys_model_deployments WHERE owner_id = ? AND request_key = ? ORDER BY created_at DESC, task_id DESC LIMIT 1");
+        let row = burncloud_database::sqlx::query(&sql)
+            .bind(crate::api::LOCAL_OWNER_ID.to_string())
+            .bind(request_key(command)?)
+            .fetch_optional(
+                self.db
+                    .get_connection()
+                    .map_err(|_| TaskError::storage("部署数据库不可用"))?
+                    .pool(),
+            )
+            .await
+            .map_err(|_| TaskError::storage("本地部署查询失败"))?;
+        let Some(row) = row else { return Ok(None) };
+        if row
+            .try_get::<String, _>("status")
+            .map_err(|_| TaskError::storage("无法读取部署状态"))?
+            != "succeeded"
+            || row_i32(&row, "cancel_requested")? != 0
+        {
+            return Ok(None);
+        }
+        row.try_get("task_id")
+            .map(Some)
+            .map_err(|_| TaskError::storage("无法读取部署编号"))
+    }
+
     /// 原子登记或加入当前所有者上相同请求的在途任务。
     ///
     /// # Errors
