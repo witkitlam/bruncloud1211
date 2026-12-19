@@ -594,6 +594,17 @@ fn catalog_rejects_unsafe_links_and_duplicate_suffixes_in_search_results() {
     }
 }
 
+#[test]
+fn precheck_defaults_to_available_for_legacy_catalog_responses() {
+    let model: CatalogModel = serde_json::from_value(item(true, "modelscope")).expect("目录模型");
+    assert_eq!(model.precheck, PrecheckStatus::Available);
+
+    let mut unavailable = item(true, "modelscope");
+    unavailable["precheck"] = json!("unavailable");
+    let model: CatalogModel = serde_json::from_value(unavailable).expect("目录模型");
+    assert_eq!(model.precheck, PrecheckStatus::Unavailable);
+}
+
 #[tokio::test]
 async fn search_publishes_snapshots_and_only_reports_empty_final_results() {
     let partial = json!({"done":false,"items":[item(false,"hf-mirror")]}).to_string();
@@ -984,6 +995,7 @@ fn preset_accepts_stable_id_for_gguf_repository_but_search_result_does_not() {
             disk_recommended: "8G".into(),
         }),
         identity_status: Some(IdentityStatus::Verified),
+        precheck: PrecheckStatus::Available,
     };
     assert!(preset.validate().is_ok());
 

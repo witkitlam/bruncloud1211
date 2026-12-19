@@ -22,7 +22,7 @@ use axum::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{fs, sync::mpsc, task::JoinSet};
 
 use burncloud_supply_model::Variant;
 
@@ -55,6 +55,90 @@ struct AppState {
 }
 
 const MODEL_INTRODUCING_MESSAGE: &str = "该模型正在开发引进中，敬请期待";
+const NETWORK_CHECK_MESSAGE: &str = "网络检查失败，请稍后重试";
+
+// 预检结果只拦截当前确认失败的仓库；未命中清单的模型仍走现有实时发现。
+const PRECHECK_UNAVAILABLE_IDS: &[&str] = &[
+    "llava-v1.5-13b",
+    "llava-v1.6-34b",
+    "qwen3-coder-480b-a3b-instruct",
+    "qwen-0.5b-chat",
+    "qwen-1.8b-chat",
+    "qwen-4b-chat",
+    "qwen-32b-chat",
+    "qwen-110b-chat",
+    "h2ogpt-4096-llama2-70b-chat",
+    "qwen3-vl-30b-a3b-instruct-fp8",
+    "mistral-small-3.2-22b-instruct-2506",
+    "granite-3.1-1b-a800m-instruct",
+    "vllm-translategemma-4b-it",
+    "vllm-translategemma-12b-it",
+    "vllm-translategemma-27b-it",
+    "falcon3",
+    "falcon3-row-135",
+    "falcon3-row-136",
+    "falcon3-row-137",
+    "qwen2.5-math-prm-7b",
+    "qwen2.5-math-prm-72b",
+    "hermes-2-pro-bakllava-mistral-7b",
+    "medllama2_7b",
+    "deepseek-ocr-chinese-3b-merged",
+    "iapyx-solar-pro-22b-qlora",
+    "bespoke-minicheck-7b",
+    "rnj-1-instruct-mlx-8bit",
+    "mistral-medium-3.5-128b-nvfp4",
+    "perplexity-ai_r1-1776-distill-llama-70b-gguf",
+    "perplexity-ai_r1-1776-distill-llama-70b-gguf-row-329",
+    "olens-tulu3-70b",
+    "qwen2.5-math-7b-instruct_math_training_response_aidc-ai__marco-o1_common_correct_macro_7b",
+    "semsimula-ladder-owt-d384-gpt2-matched-2b",
+    "sdar-4b-chat-b16-distill-search",
+    "mlx-d3-flash-9b",
+    "mlx-clef-flash-9b",
+    "minicpm-v-4.5-8b-lmk",
+    "autotrust-jev-35b-mlx-4bit-mixed",
+    "pplx-decider-v1-27b",
+    "pplx-decider-flash-v1.3-mlx-4bit",
+];
+
+const PRECHECK_RETEST_IDS: &[&str] = &[
+    "deepseek-r1-distill-llama-70b",
+    "qwen2.5-32b-instruct",
+    "qwen3.5-27b",
+];
+
+/// 预置模型在客户端展示和状态检查前的静态预检结论。
+///
+/// # Examples
+/// `unavailable` 用于确认仓库失败项；不在三份预检清单内的模型默认可用。
+///
+/// # Notes
+/// 本字段是上游预检快照，不能替代本机下载校验、硬件检查或部署健康检查。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PrecheckStatus {
+    /// 当前未命中失败清单，可进入现有下载流程。
+    Available,
+    /// 本次远程预检失败或身份待核验，客户端展示引进中。
+    Unavailable,
+    /// 仓库身份仍待人工核验，客户端禁止下载。
+    IdentityPending,
+    /// 上次预检结果不确定，仍允许实时复测。
+    Retest,
+}
+
+fn preset_precheck(preset: &presets::Preset) -> PrecheckStatus {
+    if preset.identity_status == presets::IdentityStatus::PendingValidation {
+        return PrecheckStatus::IdentityPending;
+    }
+    if PRECHECK_UNAVAILABLE_IDS.contains(&preset.id.as_str()) {
+        return PrecheckStatus::Unavailable;
+    }
+    if PRECHECK_RETEST_IDS.contains(&preset.id.as_str()) {
+        return PrecheckStatus::Retest;
+    }
+    PrecheckStatus::Available
+}
 
 /// 构建由主服务统一管理的三个模型选择接口。
 ///
@@ -89,7 +173,30 @@ fn bad_request(message: &str) -> Response {
 
 async fn list_presets() -> Response {
     match presets::all() {
-        Ok(items) => Json(items).into_response(),
+        Ok(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for preset in items {
+                match serde_json::to_value(preset) {
+                    Ok(mut value) => {
+                        value["precheck"] = serde_json::to_value(preset_precheck(preset))
+                            .unwrap_or(serde_json::Value::String("available".into()));
+                        values.push(value);
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "预置模型目录序列化失败");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({
+                                "code": "preset_catalog_invalid",
+                                "message": "预置模型目录无效"
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            Json(values).into_response()
+        }
         Err(error) => {
             tracing::error!(%error, "预置模型目录校验失败");
             (
@@ -444,28 +551,70 @@ async fn catalog_variants(
         }),
         Ok(Err(crate::api::model_resolution::DiscoveryError::Unavailable(error))) => {
             tracing::debug!(%error, "上游不可用，尝试精确匹配已验证的本地工件");
+            let variants = verified_local_variants(local_fallback_variants(
+                source, resource, records, preset,
+            )?)
+            .await;
+            let has_verified_local = !variants.is_empty();
             Ok(CatalogVariants {
-                variants: local_fallback_variants(source, resource, records, preset)?,
-                downloadable: false,
-                unavailable_reason: Some(UnavailableReason {
+                downloadable: has_verified_local,
+                variants,
+                unavailable_reason: (!has_verified_local).then_some(UnavailableReason {
                     code: "repository_unavailable",
-                    message: MODEL_INTRODUCING_MESSAGE,
+                    message: NETWORK_CHECK_MESSAGE,
                 }),
             })
         }
         Err(error) => {
             tracing::debug!(?error, "上游文件发现超时，尝试精确匹配已验证的本地工件");
+            let variants = verified_local_variants(local_fallback_variants(
+                source, resource, records, preset,
+            )?)
+            .await;
+            let has_verified_local = !variants.is_empty();
             Ok(CatalogVariants {
-                variants: local_fallback_variants(source, resource, records, preset)?,
-                downloadable: false,
-                unavailable_reason: Some(UnavailableReason {
+                downloadable: has_verified_local,
+                variants,
+                unavailable_reason: (!has_verified_local).then_some(UnavailableReason {
                     code: "repository_unavailable",
-                    message: MODEL_INTRODUCING_MESSAGE,
+                    message: NETWORK_CHECK_MESSAGE,
                 }),
             })
         }
         Ok(Err(error @ crate::api::model_resolution::DiscoveryError::Invalid(_))) => Err(error),
     }
+}
+
+async fn local_file_matches(variant: &StatusVariant) -> bool {
+    let Some(path) = variant.local_path.as_deref() else {
+        return false;
+    };
+    match fs::metadata(path).await {
+        Ok(metadata) if metadata.is_file() && metadata.len() == variant.file_size_bytes => true,
+        Ok(metadata) => {
+            tracing::debug!(
+                path,
+                expected = variant.file_size_bytes,
+                actual = metadata.len(),
+                "本地模型文件大小与下载凭证不一致"
+            );
+            false
+        }
+        Err(error) => {
+            tracing::debug!(%error, path, "本地模型文件不存在或无法读取");
+            false
+        }
+    }
+}
+
+async fn verified_local_variants(mut variants: Vec<StatusVariant>) -> Vec<StatusVariant> {
+    let mut kept = Vec::with_capacity(variants.len());
+    for variant in variants.drain(..) {
+        if local_file_matches(&variant).await {
+            kept.push(variant);
+        }
+    }
+    kept
 }
 
 fn local_fallback_variants(
@@ -559,6 +708,10 @@ fn status_response(
     clippy::cognitive_complexity,
     reason = "状态查询需协调身份校验、远端页面兼容状态、本地凭据与实时工件发现"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "预检、本机恢复和实时发现共享同一状态响应契约"
+)]
 async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQuery>) -> Response {
     let (resource, preset) = match (query.preset, query.model, query.source, query.revision) {
         (Some(id), None, None, None) => {
@@ -593,22 +746,6 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         return bad_request("模型仓库或修订号无效");
     };
     let identity_status = preset.map(|item| item.identity_status);
-    if identity_status == Some(presets::IdentityStatus::PendingValidation) {
-        return status_response(
-            &resource,
-            &url,
-            "developing",
-            identity_status,
-            CatalogVariants {
-                variants: Vec::new(),
-                downloadable: false,
-                unavailable_reason: Some(UnavailableReason {
-                    code: "preset_identity_pending",
-                    message: MODEL_INTRODUCING_MESSAGE,
-                }),
-            },
-        );
-    }
 
     let records = match &state.database {
         Some(database) => {
@@ -650,6 +787,61 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         return local_status_response(&state, &resource, &url, identity_status, preset, &records)
             .await;
     }
+
+    let precheck = preset.map(preset_precheck);
+    if matches!(
+        precheck,
+        Some(PrecheckStatus::Unavailable | PrecheckStatus::IdentityPending)
+    ) {
+        let variants = match local_fallback_variants(
+            match resource.source {
+                Source::ModelScope => ModelSource::ModelScope,
+                Source::HfMirror => ModelSource::HfMirror,
+                Source::HuggingFace => ModelSource::HuggingFace,
+            },
+            &resource,
+            &records,
+            preset,
+        ) {
+            Ok(variants) => verified_local_variants(variants).await,
+            Err(crate::api::model_resolution::DiscoveryError::Invalid(_)) => {
+                return bad_request("模型仓库或修订号无效");
+            }
+            Err(_) => Vec::new(),
+        };
+        if !variants.is_empty() {
+            return status_response(
+                &resource,
+                &url,
+                "downloadable",
+                identity_status,
+                CatalogVariants {
+                    variants,
+                    downloadable: true,
+                    unavailable_reason: None,
+                },
+            );
+        }
+        return status_response(
+            &resource,
+            &url,
+            "developing",
+            identity_status,
+            CatalogVariants {
+                variants: Vec::new(),
+                downloadable: false,
+                unavailable_reason: Some(UnavailableReason {
+                    code: if precheck == Some(PrecheckStatus::IdentityPending) {
+                        "preset_identity_pending"
+                    } else {
+                        "precheck_unavailable"
+                    },
+                    message: MODEL_INTRODUCING_MESSAGE,
+                }),
+            },
+        );
+    }
+
     let catalog = match catalog_variants(&state, &resource, &records, preset).await {
         Ok(catalog) => catalog,
         Err(crate::api::model_resolution::DiscoveryError::Invalid(_)) => {
@@ -699,6 +891,7 @@ async fn local_status_response(
     let Ok(mut variants) = local_fallback_variants(source, resource, records, preset) else {
         return bad_request("已保存的模型身份无效");
     };
+    variants = verified_local_variants(variants).await;
     if let Some(db) = &state.database {
         let store = crate::model_deployment_store::DeploymentStore::new(db.clone());
         for variant in &mut variants {

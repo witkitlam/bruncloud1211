@@ -51,6 +51,7 @@ fn model(name: &str) -> CatalogModel {
         resource_url: None,
         hardware: None,
         identity_status: None,
+        precheck: PrecheckStatus::Available,
     }
 }
 fn page(names: &[&str], done: bool) -> CatalogPage<CatalogModel> {
@@ -62,6 +63,7 @@ fn preset_model(id: &str) -> CatalogModel {
     model.id = id.to_owned();
     model.preset = true;
     model.identity_status = Some(IdentityStatus::Verified);
+    model.precheck = PrecheckStatus::Available;
     model
 }
 
@@ -154,6 +156,38 @@ fn empty_query_shows_featured_presets_in_order_and_expands_the_unique_remainder(
         .collect::<std::collections::HashSet<_>>();
     assert_eq!(unique.len(), 388);
     assert_eq!(visible_models(&models, "", false).len(), 19);
+}
+
+#[test]
+fn expanded_precheck_order_is_available_retest_then_blocked() {
+    let mut models = FEATURED_PRESET_IDS
+        .iter()
+        .map(|id| preset_model(id))
+        .collect::<Vec<_>>();
+    for (index, precheck) in [
+        PrecheckStatus::Unavailable,
+        PrecheckStatus::Retest,
+        PrecheckStatus::IdentityPending,
+        PrecheckStatus::Available,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut model = preset_model(&format!("additional-{index}"));
+        model.precheck = precheck;
+        models.push(model);
+    }
+
+    let expanded = visible_models(&models, "", true);
+    let remainder = &expanded[FEATURED_PRESET_IDS.len()..];
+    assert_eq!(remainder[0].id, "additional-3");
+    assert_eq!(remainder[0].precheck, PrecheckStatus::Available);
+    assert_eq!(remainder[1].id, "additional-1");
+    assert_eq!(remainder[1].precheck, PrecheckStatus::Retest);
+    assert_eq!(remainder[2].id, "additional-0");
+    assert_eq!(remainder[2].precheck, PrecheckStatus::Unavailable);
+    assert_eq!(remainder[3].id, "additional-2");
+    assert_eq!(remainder[3].precheck, PrecheckStatus::IdentityPending);
 }
 
 #[test]

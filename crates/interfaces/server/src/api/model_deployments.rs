@@ -269,6 +269,11 @@ async fn get_deployment(State(state): State<AppState>, Path(task_id): Path<Strin
     response
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "恢复流程必须校验任务、工件、运行时和路由的完整状态链"
+)]
+#[expect(clippy::too_many_lines, reason = "单任务恢复路径需要完整失败处理")]
 async fn restore_completed_deployment(
     State(state): State<AppState>,
     Path(task_id): Path<String>,

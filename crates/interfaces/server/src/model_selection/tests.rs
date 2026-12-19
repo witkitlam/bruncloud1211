@@ -926,18 +926,14 @@ async fn catalog_fallback_requires_exact_success_receipt_and_keeps_unavailable_r
         result.unavailable_reason.as_ref().map(|reason| reason.code),
         Some("repository_unavailable")
     );
-    assert_eq!(result.variants.len(), 1);
-    assert_eq!(result.variants[0].artifact_source, good_uri);
-    assert_eq!(result.variants[0].file_size_bytes, 4096);
     assert_eq!(
-        result.variants[0].artifact_status,
-        ArtifactStatus::Downloaded
+        result
+            .unavailable_reason
+            .as_ref()
+            .map(|reason| reason.message),
+        Some(NETWORK_CHECK_MESSAGE)
     );
-    assert!(result.variants[0].downloaded);
-    assert_eq!(
-        result.variants[0].local_path.as_deref(),
-        Some("C:/models/model.gguf")
-    );
+    assert!(result.variants.is_empty());
 }
 
 #[tokio::test]
@@ -1233,4 +1229,191 @@ async fn catalog_survives_restart_and_matches_current_remote_artifact() {
         assert_eq!(body["downloaded"], expected == "downloaded");
         assert_eq!(body["actual_sha256"].as_str(), (expected == "downloaded").then_some(digest));
     }
+}
+
+#[tokio::test]
+async fn preset_precheck_lists_stay_inside_the_catalog_and_have_fixed_counts() {
+    let items = preset_catalog_items().await;
+    assert_eq!(items.len(), 388);
+    assert_eq!(PRECHECK_UNAVAILABLE_IDS.len(), 40);
+    assert_eq!(PRECHECK_RETEST_IDS.len(), 3);
+    let pending_ids: Vec<_> = presets::all()
+        .expect("有效目录")
+        .iter()
+        .filter(|preset| preset.identity_status == presets::IdentityStatus::PendingValidation)
+        .map(|preset| preset.id.as_str())
+        .collect();
+    assert_eq!(pending_ids.len(), 5);
+
+    let catalog_ids: std::collections::HashSet<_> = items
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    let mut checked = std::collections::HashSet::new();
+    for id in PRECHECK_UNAVAILABLE_IDS
+        .iter()
+        .copied()
+        .chain(PRECHECK_RETEST_IDS.iter().copied())
+        .chain(pending_ids.iter().copied())
+    {
+        assert!(catalog_ids.contains(id), "预检 ID 不在 388 个目录内：{id}");
+        assert!(checked.insert(id), "预检清单重复：{id}");
+    }
+
+    for item in &items {
+        let id = item["id"].as_str().expect("预置模型 ID");
+        let preset = presets::find(id).expect("目录有效").expect("预置存在");
+        let precheck = if preset.identity_status == presets::IdentityStatus::PendingValidation {
+            "identity_pending"
+        } else if PRECHECK_UNAVAILABLE_IDS.contains(&id) {
+            "unavailable"
+        } else if PRECHECK_RETEST_IDS.contains(&id) {
+            "retest"
+        } else {
+            "available"
+        };
+        assert_eq!(item["precheck"], precheck, "{id} 预检状态");
+    }
+}
+
+#[tokio::test]
+async fn unavailable_presets_are_blocked_without_remote_requests() {
+    let h = Harness::new().await;
+    let value = h.json("/api/models/status?preset=qwen-0.5b-chat").await;
+    assert_eq!(value["status"], "developing");
+    assert_eq!(value["downloadable"], false);
+    assert_eq!(value["unavailable_reason"]["code"], "precheck_unavailable");
+    assert_eq!(
+        value["unavailable_reason"]["message"],
+        MODEL_INTRODUCING_MESSAGE
+    );
+    assert_eq!(value["variants"].as_array().expect("空工件列表").len(), 0);
+    assert!(h.calls.lock().expect("请求锁").is_empty());
+}
+
+#[tokio::test]
+async fn pending_identity_presets_are_blocked_without_remote_requests() {
+    let h = Harness::new().await;
+    let value = h
+        .json("/api/models/status?preset=nsfw_image_detection")
+        .await;
+    assert_eq!(value["status"], "developing");
+    assert_eq!(value["downloadable"], false);
+    assert_eq!(
+        value["unavailable_reason"]["code"],
+        "preset_identity_pending"
+    );
+    assert_eq!(
+        value["unavailable_reason"]["message"],
+        MODEL_INTRODUCING_MESSAGE
+    );
+    assert!(h.calls.lock().expect("请求锁").is_empty());
+}
+
+#[tokio::test]
+async fn retest_presets_continue_live_checks() {
+    let h = Harness::new().await;
+    let items = h.json("/api/models/presets").await;
+    let ids: Vec<_> = items
+        .as_array()
+        .expect("预置列表")
+        .iter()
+        .filter(|item| item["precheck"] == "retest")
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids.len(), PRECHECK_RETEST_IDS.len());
+    for id in ids {
+        let value = h.json(&format!("/api/models/status?preset={id}")).await;
+        assert_eq!(value["status"], "downloadable", "{id} 继续实时检查");
+        assert_eq!(value["downloadable"], true);
+    }
+    assert_eq!(
+        h.calls.lock().expect("请求锁").len(),
+        PRECHECK_RETEST_IDS.len()
+    );
+}
+
+#[tokio::test]
+async fn upstream_errors_report_retryable_network_message() {
+    let h = Harness::new().await;
+    let value = h
+        .json("/api/models/status?model=owner/denied&source=hf-mirror")
+        .await;
+    assert_eq!(value["status"], "developing");
+    assert_eq!(value["downloadable"], false);
+    assert_eq!(
+        value["unavailable_reason"]["message"],
+        NETWORK_CHECK_MESSAGE
+    );
+}
+
+#[tokio::test]
+async fn verified_local_file_restores_a_prechecked_unavailable_model() {
+    let mut h = Harness::new().await;
+    let temporary = tempfile::tempdir().expect("临时目录");
+    let models = temporary.path().join("models");
+    tokio::fs::create_dir_all(&models).await.expect("模型目录");
+    struct RestoreModelDirectory(Option<std::ffi::OsString>);
+    impl Drop for RestoreModelDirectory {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", value),
+                None => std::env::remove_var("BURNCLOUD_MODEL_DATA_DIR"),
+            }
+        }
+    }
+    let _restore = RestoreModelDirectory(std::env::var_os("BURNCLOUD_MODEL_DATA_DIR"));
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &models);
+    let path = models.join("model-Q4_K_M.gguf");
+    tokio::fs::write(&path, b"abc").await.expect("写入本地工件");
+    let digest = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let file = temporary.path().join("catalog.db");
+    let url = burncloud_database::sqlite_url(
+        &file.to_string_lossy().replace('\\', "/"),
+        cfg!(windows),
+        true,
+    );
+    let db = burncloud_database::create_database_with_url(&url)
+        .await
+        .expect("建库");
+    db.execute_query_with_params(
+        "INSERT INTO sys_downloads (url, status, download_dir, filename, retry_count, model, \
+         source, revision, variant_id, artifact_uri, checksum, actual_sha256, final_path, \
+         total_length, completed_length) VALUES \
+     ('https://modelscope.cn/models/Qwen/Qwen-0.5b-Chat/resolve/master/model-Q4_K_M.gguf', \
+         'succeeded', 'models', 'model-Q4_K_M.gguf', 0, 'Qwen/Qwen-0.5b-Chat', \
+         'modelscope', 'master', 'model-Q4_K_M.gguf', \
+         'https://modelscope.cn/models/Qwen/Qwen-0.5b-Chat/resolve/master/model-Q4_K_M.gguf', \
+         ?, ?, ?, 3, 3)",
+        vec![
+            digest.into(),
+            digest.into(),
+            path.to_string_lossy().into_owned(),
+        ],
+    )
+    .await
+    .expect("写入已验证下载凭据");
+    drop(db);
+    let db = Arc::new(
+        burncloud_database::create_database_with_url(&url)
+            .await
+            .expect("重新连接同一数据库"),
+    );
+    let config = Config {
+        modelscope: h.state.config.modelscope.clone(),
+        hf_mirror: h.state.config.hf_mirror.clone(),
+        huggingface: h.state.config.huggingface.clone(),
+        search_timeout: h.state.config.search_timeout,
+        probe_timeout: h.state.config.probe_timeout,
+    };
+    h.router = app(config, h.state.client.clone(), Some(db));
+
+    let value = h.json("/api/models/status?preset=qwen-0.5b-chat").await;
+    assert_eq!(value["status"], "downloadable");
+    assert_eq!(value["downloadable"], true);
+    assert_eq!(value["artifact_status"], "downloaded");
+    assert_eq!(value["downloaded"], true);
+    assert_eq!(value["actual_sha256"], digest);
+    assert_eq!(value["variants"].as_array().expect("本机工件").len(), 1);
+    assert!(h.calls.lock().expect("请求锁").is_empty());
 }

@@ -214,6 +214,10 @@ async fn login(State(state): State<AppState>, Json(payload): Json<LoginDto>) -> 
 /// Persist minimal client state in the BurnCloud user data directory so the
 /// desktop client can resume an authenticated session after restart.
 /// File is created with 0o600 permissions on Unix (owner-only read/write).
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "客户端状态持久化需覆盖目录、文件和原子替换"
+)]
 fn persist_client_state(username: &str, token: &str) {
     let Some(dir) = dirs::data_local_dir().map(|path| path.join("BurnCloud")) else {
         tracing::warn!("failed to resolve BurnCloud client-state directory");

@@ -192,7 +192,13 @@ pub async fn find_verified_task(
     let Some(path) = crate::utils::existing_database_file(path).await? else {
         return Ok(None);
     };
-    if !verify_local_artifact_file(&path, row.total_length, checksum).await? {
+    if !Box::pin(verify_local_artifact_file(
+        &path,
+        row.total_length,
+        checksum,
+    ))
+    .await?
+    {
         return Ok(None);
     }
     Ok(Some(row.id))
@@ -249,7 +255,10 @@ pub async fn catalog_downloads(
     source: &str,
     revision: &str,
 ) -> Result<Vec<CatalogDownload>, DownloadError> {
-    catalog_downloads_internal(database, model, source, revision, true).await
+    Box::pin(catalog_downloads_internal(
+        database, model, source, revision, true,
+    ))
+    .await
 }
 
 /// 读取模型选择页需要的本机下载快照。
@@ -270,9 +279,16 @@ pub async fn catalog_downloads_local(
     source: &str,
     revision: &str,
 ) -> Result<Vec<CatalogDownload>, DownloadError> {
-    catalog_downloads_internal(database, model, source, revision, false).await
+    Box::pin(catalog_downloads_internal(
+        database, model, source, revision, false,
+    ))
+    .await
 }
 
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "目录过滤必须同时核对任务状态、身份凭据和磁盘文件"
+)]
 async fn catalog_downloads_internal(
     database: Arc<Database>,
     model: &str,
@@ -303,7 +319,12 @@ async fn catalog_downloads_internal(
                     match crate::utils::existing_database_file(path).await {
                         Ok(Some(path)) => {
                             let result = if verify_digest {
-                                verify_local_artifact_file(&path, row.total_length, &checksum).await
+                                Box::pin(verify_local_artifact_file(
+                                    &path,
+                                    row.total_length,
+                                    &checksum,
+                                ))
+                                .await
                             } else {
                                 verify_local_artifact_metadata(&path, row.total_length).await
                             };

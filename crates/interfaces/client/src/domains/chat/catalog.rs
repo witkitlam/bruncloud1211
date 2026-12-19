@@ -57,6 +57,8 @@ pub(super) struct CatalogModel {
     pub(super) hardware: Option<HardwareRequirements>,
     #[serde(default)]
     pub(super) identity_status: Option<IdentityStatus>,
+    #[serde(default)]
+    pub(super) precheck: PrecheckStatus,
 }
 
 /// 服务端预置项身份校验状态。
@@ -73,6 +75,27 @@ pub(super) enum IdentityStatus {
     Verified,
     /// 仓库身份待人工核对，不允许下载。
     PendingValidation,
+}
+
+/// 服务端模型仓库预检结论；只用于排序和文案，不替代本机校验。
+///
+/// # Examples
+/// 未命中失败清单的模型反序列化为 `PrecheckStatus::Available`。
+///
+/// # Notes
+/// `retest` 仍需要实时检查，网络失败不能显示为引进中。
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PrecheckStatus {
+    /// 未命中当前失败清单，可进入现有流程。
+    #[default]
+    Available,
+    /// 本次预检失败或身份待核验。
+    Unavailable,
+    /// 仓库身份仍待人工核验。
+    IdentityPending,
+    /// 上次结果不确定，仍允许实时复测。
+    Retest,
 }
 
 /// 目录接口中的六项硬件配置，保留来源表格的数值及单位。
@@ -1266,6 +1289,7 @@ impl CatalogClient {
                 disk_recommended: "1G".into(),
             }),
             identity_status: preset.then_some(IdentityStatus::Verified),
+            precheck: PrecheckStatus::Available,
         };
         let has_saved_variant = preference.variant_id.is_some() && preference.checksum.is_some();
         let inspection = self

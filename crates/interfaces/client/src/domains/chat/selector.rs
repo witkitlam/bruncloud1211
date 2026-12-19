@@ -3,7 +3,8 @@
 use super::{
     catalog::{
         ArtifactStatus, CatalogClient, CatalogInspection, CatalogModel, CatalogPage,
-        CatalogSelection, CatalogVersion, IdentityStatus, UnavailableReason, VersionStatus,
+        CatalogSelection, CatalogVersion, IdentityStatus, PrecheckStatus, UnavailableReason,
+        VersionStatus,
     },
     model::{gib, ChatError},
     state::ChatState,
@@ -58,7 +59,23 @@ fn visible_models<'a>(
         }
     }
     if show_more {
-        for model in models {
+        // 展开目录时只改变非精选项顺序，避免失败项挤占可用模型的位置。
+        let mut remainder: Vec<&CatalogModel> = models
+            .iter()
+            .filter(|model| model.preset && !seen.contains(model.id.as_str()))
+            .collect();
+        remainder.sort_by_key(|model| match model.precheck {
+            PrecheckStatus::Available => 0,
+            PrecheckStatus::Retest => 1,
+            PrecheckStatus::Unavailable | PrecheckStatus::IdentityPending => 2,
+        });
+        for model in remainder {
+            if seen.insert(model.id.as_str()) {
+                visible.push(model);
+            }
+        }
+        // 非预置搜索目录只在有结果时出现，保持原有到达顺序。
+        for model in models.iter().filter(|model| !model.preset) {
             if seen.insert(model.id.as_str()) {
                 visible.push(model);
             }

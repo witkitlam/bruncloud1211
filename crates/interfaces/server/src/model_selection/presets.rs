@@ -467,7 +467,7 @@ pub(crate) enum IdentityStatus {
 /// 多个目录项可以绑定同一仓库，但不能共享目录 ID。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Preset {
-    id: String,
+    pub(crate) id: String,
     name: String,
     preset: bool,
     resource_url: String,
