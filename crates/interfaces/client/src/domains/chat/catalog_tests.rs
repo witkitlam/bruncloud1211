@@ -763,7 +763,7 @@ async fn pending_catalog_identity_is_visible_but_not_downloadable() {
     response["downloadable"] = json!(false);
     response["unavailable_reason"] = json!({
         "code":"preset_identity_pending",
-        "message":"该预置模型身份待校验，暂不可下载"
+        "message":"该模型正在开发引进中，敬请期待"
     });
     response["variants"] = json!([]);
     let service = json_server(vec![response]).await;
@@ -2598,7 +2598,7 @@ async fn verified_catalog_variant_is_used_without_posting_a_download() {
     let mut request = download_request(DOWNLOAD_DIGEST);
     let v = &request.variant;
     let response = json!({"status":"downloadable", "model":"Qwen/Qwen3-8B", "source":"modelscope", "revision":"master", "resource_url":version().resource_url,
-        "downloadable":false,"unavailable_reason":{"code":"repository_unavailable","message":"仓库暂不可用"},"identity_status":"verified",
+        "downloadable":false,"unavailable_reason":{"code":"repository_unavailable","message":"该模型正在开发引进中，敬请期待"},"identity_status":"verified",
         "artifact_status":"downloaded", "downloaded":true, "local_path":"/node/m.gguf", "actual_sha256":DOWNLOAD_DIGEST,
         "variants":[{"id":v.id,"quantization":v.quantization,"runtime":v.runtime,"artifact_source":v.artifact_source,"expected_sha256":DOWNLOAD_DIGEST,"file_size_bytes":1,"ram_bytes":1,"vram_bytes":0,"disk_bytes":1,"downloaded":true,"artifact_status":"downloaded","local_path":"/node/m.gguf","actual_sha256":DOWNLOAD_DIGEST}]});
     let service = json_server(vec![response]).await;

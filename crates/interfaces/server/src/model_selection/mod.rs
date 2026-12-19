@@ -54,6 +54,8 @@ struct AppState {
     database: Option<Arc<Database>>,
 }
 
+const MODEL_INTRODUCING_MESSAGE: &str = "该模型正在开发引进中，敬请期待";
+
 /// 构建由主服务统一管理的三个模型选择接口。
 ///
 /// # Examples
@@ -428,7 +430,7 @@ async fn catalog_variants(
                 downloadable,
                 unavailable_reason: (!downloadable).then_some(UnavailableReason {
                     code: "no_gguf_artifact",
-                    message: "该仓库修订没有可验证的 GGUF 工件",
+                    message: MODEL_INTRODUCING_MESSAGE,
                 }),
             })
         }
@@ -437,7 +439,7 @@ async fn catalog_variants(
             downloadable: false,
             unavailable_reason: Some(UnavailableReason {
                 code: "repository_not_found",
-                message: "模型仓库或指定修订不存在",
+                message: MODEL_INTRODUCING_MESSAGE,
             }),
         }),
         Ok(Err(crate::api::model_resolution::DiscoveryError::Unavailable(error))) => {
@@ -447,7 +449,7 @@ async fn catalog_variants(
                 downloadable: false,
                 unavailable_reason: Some(UnavailableReason {
                     code: "repository_unavailable",
-                    message: "模型仓库暂时不可访问",
+                    message: MODEL_INTRODUCING_MESSAGE,
                 }),
             })
         }
@@ -458,7 +460,7 @@ async fn catalog_variants(
                 downloadable: false,
                 unavailable_reason: Some(UnavailableReason {
                     code: "repository_unavailable",
-                    message: "模型仓库暂时不可访问",
+                    message: MODEL_INTRODUCING_MESSAGE,
                 }),
             })
         }
@@ -602,7 +604,7 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
                 downloadable: false,
                 unavailable_reason: Some(UnavailableReason {
                     code: "preset_identity_pending",
-                    message: "该预置模型身份待校验，暂不可下载",
+                    message: MODEL_INTRODUCING_MESSAGE,
                 }),
             },
         );
@@ -648,17 +650,6 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         return local_status_response(&state, &resource, &url, identity_status, preset, &records)
             .await;
     }
-    let remote_status = match sources::probe(&state.client, &state.config, url.clone()).await {
-        Ok(200) => "downloadable",
-        Ok(code) => {
-            tracing::debug!(code, model = %resource.model, "模型资源页面不可访问");
-            "developing"
-        }
-        Err(error) => {
-            tracing::warn!(%error, model = %resource.model, "模型资源页面探测失败");
-            "developing"
-        }
-    };
     let catalog = match catalog_variants(&state, &resource, &records, preset).await {
         Ok(catalog) => catalog,
         Err(crate::api::model_resolution::DiscoveryError::Invalid(_)) => {
@@ -674,6 +665,11 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
             )
                 .into_response();
         }
+    };
+    let remote_status = if catalog.downloadable {
+        "downloadable"
+    } else {
+        "developing"
     };
     status_response(&resource, &url, remote_status, identity_status, catalog)
 }

@@ -411,7 +411,7 @@ fn download_starts_detection_once_preserves_draft_and_stops_before_artifacts() {
         .as_ref()
         .expect("原因")
         .reason
-        .contains("工件解析"));
+        .contains("该模型正在开发引进中，敬请期待"));
     assert!(card.model.variants.is_empty());
     assert!(card.local_path.is_none());
     assert!(card.actual_digest.is_none());

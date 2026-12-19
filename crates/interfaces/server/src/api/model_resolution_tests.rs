@@ -221,7 +221,7 @@ async fn error_response_is_json_and_not_cacheable() {
     let response = error_response(
         StatusCode::NOT_FOUND,
         "model_repository_not_found",
-        "模型仓库或指定修订不存在",
+        "该模型正在开发引进中，敬请期待",
     );
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(

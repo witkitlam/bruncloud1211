@@ -830,7 +830,7 @@ impl CatalogServer {
                             json!({"status":status,"model":"owner/Test-1","revision":"master","source":"modelscope",
                                 "resource_url":"https://modelscope.cn/models/owner/Test-1/files?Revision=master",
                                 "downloadable":downloadable,
-                                "unavailable_reason":if downloadable {None} else {Some(json!({"code":"no_gguf_artifact","message":"无可下载工件"}))},
+                                "unavailable_reason":if downloadable {None} else {Some(json!({"code":"no_gguf_artifact","message":"该模型正在开发引进中，敬请期待"}))},
                                 "identity_status":"verified","artifact_status":"not_downloaded","downloaded":false,
                                 "local_path":null,"actual_sha256":null,"variants":variants}),
                         )
@@ -962,7 +962,7 @@ async fn catalog_handoff_detects_once_and_stops_without_artifact_or_deployment()
     }));
     assert!(backend.calls.borrow().is_empty());
     ui.label("选择并检查硬件兼容性");
-    ui.wait_for(|probe| probe.text.contains("尚未接入该仓库版本的工件解析与部署"))
+    ui.wait_for(|probe| probe.text.contains("该模型正在开发引进中，敬请期待"))
         .await;
     assert!(ui.probe.text.contains("模型下载、校验或部署失败。"));
     assert!(!ui
@@ -1044,7 +1044,7 @@ async fn catalog_search_failure_retry_and_close_do_not_change_chat_model() {
         ui.wait_for(|probe| probe.text.contains("测试型号")).await;
         ui.click("chat-model-option");
         // 没有通过校验的 GGUF 工件时，应展示不可用原因而不是确认入口。
-        ui.wait_for(|probe| probe.text.contains("无可下载工件"))
+        ui.wait_for(|probe| probe.text.contains("该模型正在开发引进中，敬请期待"))
             .await;
         ui.label("关闭模型菜单");
         let input = ui.probe.find("aria-label", "输入消息或指令", "input");
@@ -1068,7 +1068,7 @@ async fn catalog_without_verified_artifact_cannot_be_confirmed() {
     ui.click("chat-model-trigger");
     ui.wait_for(|probe| probe.text.contains("测试型号")).await;
     ui.click("chat-model-option");
-    ui.wait_for(|probe| probe.text.contains("无可下载工件"))
+    ui.wait_for(|probe| probe.text.contains("该模型正在开发引进中，敬请期待"))
         .await;
     assert!(!ui.probe.attributes.values().any(|attrs| {
         attrs

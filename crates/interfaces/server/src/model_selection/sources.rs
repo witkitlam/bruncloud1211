@@ -339,27 +339,6 @@ pub(super) async fn search_source(
     })
 }
 
-/// 对资源页面执行 GET；调用方负责记录错误并映射为不可下载状态。
-///
-/// # Examples
-/// HTTP 200 可以显示下载入口，其他状态不能作为下载凭据。
-///
-/// # Notes
-/// 不读取页面内容，也不把页面当作模型工件。
-pub(super) async fn probe(
-    client: &reqwest::Client,
-    config: &Config,
-    url: Url,
-) -> Result<u16, reqwest::Error> {
-    client
-        .get(url)
-        .header(ACCEPT, "text/html,application/json")
-        .timeout(config.probe_timeout)
-        .send()
-        .await
-        .map(|response| response.status().as_u16())
-}
-
 /// 按版本标识去重；高优先级来源原位替换，保持到达顺序。
 #[derive(Default)]
 pub(super) struct Merged {

@@ -753,7 +753,7 @@ async fn status_uses_preset_binding_and_reports_live_artifacts() {
         assert_eq!(value["variants"].as_array().expect("空工件列表").len(), 0);
     }
     let calls = h.calls.lock().expect("请求锁");
-    assert_eq!(calls.len(), 8);
+    assert_eq!(calls.len(), 4);
     assert!(calls.iter().any(|call| call.contains("/api/v1/models/")));
     assert!(calls.iter().all(|call| !call.contains("search=")));
 }

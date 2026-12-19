@@ -1900,7 +1900,7 @@ impl ChatState {
                 ChatError {
                     kind: ErrorKind::NotConnected,
                     operation: Operation::Hardware,
-                    reason: "尚未接入该仓库版本的工件解析与部署".into(),
+                    reason: "该模型正在开发引进中，敬请期待".into(),
                 },
             );
             return;
@@ -2005,7 +2005,7 @@ impl ChatState {
             let (kind, reason) = if preparation.model.catalog_selection.is_some() {
                 (
                     ErrorKind::NotConnected,
-                    "尚未接入该仓库版本的工件解析与部署".into(),
+                    "该模型正在开发引进中，敬请期待".into(),
                 )
             } else {
                 (

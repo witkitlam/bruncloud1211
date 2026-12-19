@@ -24,6 +24,7 @@ use crate::{
 
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
 const LLAMA_CPP: &str = "llama.cpp";
+const MODEL_INTRODUCING_MESSAGE: &str = "该模型正在开发引进中，敬请期待";
 
 /// 构建服务端模型解析接口。
 ///
@@ -227,7 +228,7 @@ async fn resolve_model(
         return unsupported_reason_response(
             model.clone(),
             "preset_identity_pending",
-            "该预置模型身份待校验，暂不可下载",
+            MODEL_INTRODUCING_MESSAGE,
             state
                 .production_node
                 .resolve_selected_model_candidates(&model, vec![manifest])
@@ -263,7 +264,7 @@ async fn resolve_model(
         return unsupported_reason_response(
             model.clone(),
             "no_valid_gguf",
-            "该模型仓库修订没有可验证的 GGUF 工件",
+            MODEL_INTRODUCING_MESSAGE,
             state
                 .production_node
                 .resolve_selected_model_candidates(&model, vec![manifest])
@@ -389,14 +390,14 @@ fn discovery_error_response(error: DiscoveryError, model: &str, source: &ModelSo
         DiscoveryError::NotFound => error_response(
             StatusCode::NOT_FOUND,
             "model_repository_not_found",
-            "模型仓库或指定修订不存在",
+            MODEL_INTRODUCING_MESSAGE,
         ),
         DiscoveryError::Unavailable(reason) => {
             tracing::warn!(%reason, model = %model, source = source.label(), "模型仓库文件发现失败");
             error_response(
                 StatusCode::BAD_GATEWAY,
                 "model_repository_unavailable",
-                "模型仓库暂时不可访问",
+                MODEL_INTRODUCING_MESSAGE,
             )
         }
     }

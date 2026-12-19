@@ -403,7 +403,7 @@ pub(super) fn CatalogPicker(
                                 } else if status == Some(VersionStatus::Preparing) {
                                     span { class: "chat-row-status preparing", role: "status", "启用中..." }
                                 } else {
-                                    span { class: "chat-row-status", role: "status", "暂不可用" }
+                                    span { class: "chat-row-status", role: "status", "该模型正在开发引进中，敬请期待" }
                                 }
                             }
                         }
