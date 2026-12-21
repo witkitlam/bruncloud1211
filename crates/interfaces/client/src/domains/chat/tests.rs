@@ -2078,8 +2078,18 @@ fn downloaded_event_accepts_a_stale_progress_snapshot() {
         },
     );
     state.preparation_event(run_id, PreparationEvent::Downloaded);
+    state.preparation_event(
+        run_id,
+        PreparationEvent::DownloadProgress {
+            completed: 4,
+            total: Some(100),
+        },
+    );
     let preparation = state.preparation().expect("下载流程");
     assert_eq!(preparation.stage, PreparationStage::Verifying);
+    assert_eq!(preparation.completed_bytes, 4);
+    assert_eq!(preparation.total_bytes, Some(100));
+    assert_eq!(preparation.progress_ratio(), Some(4.0));
     assert!(preparation.error.is_none());
 }
 

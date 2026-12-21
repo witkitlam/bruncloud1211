@@ -35,5 +35,10 @@ if manager.is_executor_running().await? {
 
 - `Transport(reqwest::Error)`：常规下载 HTTP 请求或响应传输出错。
 - `Io(std::io::Error)`：下载文件或断点侧车读写、同步、替换失败。
+- `DnsResolutionFailed`：下载主机解析失败；其错误源可能包含网络诊断文本，公开提示不应原样回显。
+- `UnsafeTargetAddress`：DNS 解析目标包含回环、私网或链路本地地址，下载器拒绝请求。
+- `DirectoryIo { operation, source }`：模型数据目录创建、解析或检查失败；`operation` 是安全诊断分类，`source` 保留操作系统错误类型和代码。
 
-可用 `std::error::Error::source` 读取底层错误。现有模型下载断点与任务行为保持不变。
+服务端将地址、DNS、安全拦截和模型目录错误映射为不同的稳定响应码。日志只记录模型身份、变体、目录操作名和系统错误类型，不记录签名 URL、查询参数、密钥或本机完整路径。可用 `std::error::Error::source` 读取底层错误。
+
+摘要校验状态只在持有当前下载身份的任务注册表期间视为活动任务。进程重启后，持久化的 `verifying` 记录不会被当作成功文件复用；选择页将其显示为失败并允许重新下载，下载接口仅复用当前进程中的活动任务或完整验证成功的已有文件。

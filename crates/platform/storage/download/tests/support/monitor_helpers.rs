@@ -8,6 +8,21 @@
 )]
 
 use super::*;
+
+#[test]
+fn executor_failure_guidance_keeps_http_status_and_hides_signed_urls() {
+    let message = safe_executor_failure_message(
+        "segment 6 download failed with status 403 Forbidden https://cdn.example/model?token=private",
+    );
+    assert!(message.contains("HTTP 403"));
+    assert!(!message.contains("cdn.example"));
+    assert!(!message.contains("token=private"));
+
+    assert_eq!(
+        safe_executor_failure_message("file returned status 404 Not Found"),
+        "模型仓库中找不到所选文件，请重新解析模型文件"
+    );
+}
 use mockito::Matcher;
 use serde_json::{json, Value};
 use std::error::Error;

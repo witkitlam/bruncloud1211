@@ -30,6 +30,55 @@ pub enum DownloadError {
     Io(#[from] std::io::Error),
     #[error("无效的下载 URL：{0}")]
     InvalidUrl(String),
+    /// 下载域名解析失败；对外提示不包含主机名或底层解析文本。
+    ///
+    /// # 示例
+    /// ```
+    /// use burncloud_download::DownloadError;
+    ///
+    /// let error = DownloadError::DnsResolutionFailed("域名未解析".into());
+    /// assert!(error.to_string().contains("DNS"));
+    /// ```
+    ///
+    /// # 注意
+    /// 详细解析信息只供本地诊断，不应原样发给客户端。
+    #[error("下载源 DNS 解析失败：{0}")]
+    DnsResolutionFailed(String),
+    /// 解析到私有、回环或链路本地地址时拒绝访问，防止请求进入本机或内网。
+    ///
+    /// # 示例
+    /// ```
+    /// use burncloud_download::DownloadError;
+    ///
+    /// let error = DownloadError::UnsafeTargetAddress;
+    /// assert_eq!(error.to_string(), "下载目标地址未通过安全检查");
+    /// ```
+    ///
+    /// # 注意
+    /// 该拒绝是 SSRF 防护的一部分，不得为了下载成功而移除。
+    #[error("下载目标地址未通过安全检查")]
+    UnsafeTargetAddress,
+    /// 模型目录文件系统操作失败；保留系统错误类别，但对外不暴露本机路径。
+    ///
+    /// # 示例
+    /// ```
+    /// use burncloud_download::DownloadError;
+    ///
+    /// let error = DownloadError::DirectoryIo {
+    ///     operation: "create_model_root",
+    ///     source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    /// };
+    /// assert!(error.to_string().contains("create_model_root"));
+    /// ```
+    ///
+    /// # 注意
+    /// `source` 可供本地排查权限、空间等问题；面向用户只返回安全的固定说明。
+    #[error("模型目录文件系统操作失败：{operation}")]
+    DirectoryIo {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("无效的下载目录：{0}")]
     InvalidDirectory(String),
     #[error("无法从 URL 提取有效文件名")]
@@ -49,6 +98,10 @@ pub enum DownloadError {
 }
 
 pub(super) type Result<T> = std::result::Result<T, DownloadError>;
+
+pub(super) fn directory_io(operation: &'static str, source: std::io::Error) -> DownloadError {
+    DownloadError::DirectoryIo { operation, source }
+}
 
 pub(super) fn executor_message(message: impl Into<String>) -> DownloadError {
     DownloadError::Executor(Box::new(std::io::Error::other(message.into())))

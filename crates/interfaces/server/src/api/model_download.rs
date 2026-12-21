@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use burncloud_download::{
-    DownloadError, DownloadManager, DownloadTaskHandle,
+    CatalogDownload, DownloadError, DownloadManager, DownloadTaskHandle,
     DownloadTaskSnapshot as ManagerTaskSnapshot, DownloadTaskStatus as ManagerTaskStatus,
 };
 use reqwest::Url;
@@ -18,6 +18,7 @@ use std::{
     collections::HashMap,
     path::Path as FilePath,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, OnceCell};
@@ -119,6 +120,8 @@ struct DownloadTaskData {
 }
 
 type ValidatedDownload = DownloadRequestIdentity;
+const VERIFICATION_PROGRESS_BYTES: u64 = 16 * 1024 * 1024;
+const VERIFICATION_READ_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 struct DownloadTaskSnapshot {
@@ -141,6 +144,8 @@ struct NodeTaskState {
     final_path: Option<String>,
     actual_sha256: Option<String>,
     cancel_requested: bool,
+    verification_completed_bytes: u64,
+    verification_total_bytes: Option<u64>,
 }
 
 type TaskRegistry = Arc<Mutex<HashMap<i64, NodeTaskState>>>;
@@ -213,9 +218,9 @@ async fn create_download_task(
             .await
         {
             Ok(handle) => handle,
-            Err(error) => return download_error_response(error),
+            Err(error) => return download_error_response(error, &request),
         },
-        Err(error) => return download_error_response(error),
+        Err(error) => return download_error_response(error, &request),
     };
 
     if let Err(error) = manager
@@ -404,6 +409,34 @@ fn task_registry() -> &'static TaskRegistry {
     TASK_REGISTRY.get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
 }
 
+pub(crate) async fn download_task_is_active(
+    task_id: i64,
+    model: &str,
+    source: &str,
+    revision: &str,
+    record: &CatalogDownload,
+) -> bool {
+    let tasks = task_registry().lock().await;
+    tasks.get(&task_id).is_some_and(|task| {
+        !task.cancel_requested
+            && matches!(
+                task.status,
+                DownloadTaskState::Queued
+                    | DownloadTaskState::Downloading
+                    | DownloadTaskState::Verifying
+            )
+            && task.identity.model == model
+            && task.identity.source.as_str() == source
+            && task.identity.revision == revision
+            && task.identity.variant_id == record.variant_id
+            && task.identity.artifact_uri == record.artifact_uri
+            && task
+                .identity
+                .checksum
+                .eq_ignore_ascii_case(&record.checksum)
+    })
+}
+
 async fn register_task(
     registry: &TaskRegistry,
     task_id: i64,
@@ -421,6 +454,8 @@ async fn register_task(
         final_path: None,
         actual_sha256: None,
         cancel_requested: false,
+        verification_completed_bytes: 0,
+        verification_total_bytes: None,
     });
     matches!(
         status,
@@ -461,6 +496,19 @@ async fn task_snapshot(
         );
     }
     let status = effective_task_state(&node_state, manager_snapshot.status);
+    let (completed_bytes, total_bytes, download_speed) = if status == DownloadTaskState::Verifying {
+        (
+            node_state.verification_completed_bytes,
+            node_state.verification_total_bytes,
+            0,
+        )
+    } else {
+        (
+            manager_snapshot.completed_bytes,
+            manager_snapshot.total_bytes,
+            manager_snapshot.download_speed,
+        )
+    };
     let error = (status == DownloadTaskState::Failed).then(|| {
         node_state.error.unwrap_or_else(|| TaskError {
             code: "download_failed".into(),
@@ -475,9 +523,9 @@ async fn task_snapshot(
         task_id: manager_snapshot.task_id,
         identity: node_state.identity,
         status,
-        completed_bytes: manager_snapshot.completed_bytes,
-        total_bytes: manager_snapshot.total_bytes,
-        download_speed: manager_snapshot.download_speed,
+        completed_bytes,
+        total_bytes,
+        download_speed,
         error,
         final_path: node_state.final_path.or_else(|| {
             manager_snapshot
@@ -606,47 +654,54 @@ async fn verify_task(
     let path = match manager.wait_for_task(task_id).await {
         Ok(path) => path,
         Err(error) => {
-            let task_error = task_error_from_download(&error);
-            if let Err(persist_error) = manager
-                .mark_task_verification_failed(task_id, None, &task_error.message)
-                .await
-            {
-                tracing::warn!(
-                    task_id,
-                    error = %persist_error,
-                    "持久化下载失败状态失败"
-                );
-            }
-            finish_task_error(registry, task_id, task_error).await;
+            fail_verification(
+                manager,
+                registry,
+                task_id,
+                task_error_from_download(&error),
+                None,
+            )
+            .await;
             return;
         }
     };
-    if !begin_verification(registry, task_id).await {
+    let verification_total_bytes = match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => metadata.len(),
+        Ok(_) => {
+            let task_error = TaskError {
+                code: "download_storage_failed".to_string(),
+                message: "下载路径不是普通文件，无法校验".to_string(),
+            };
+            fail_verification(manager, registry, task_id, task_error, None).await;
+            return;
+        }
+        Err(error) => {
+            tracing::error!(task_id, error_kind = ?error.kind(), "读取模型文件元数据失败");
+            let task_error = TaskError {
+                code: "download_storage_failed".to_string(),
+                message: "下载文件无法读取，校验失败".to_string(),
+            };
+            fail_verification(manager, registry, task_id, task_error, None).await;
+            return;
+        }
+    };
+    if !begin_verification(registry, task_id, verification_total_bytes).await {
         return;
     }
 
-    let actual_sha256 = match sha256_file(&path).await {
-        Ok(checksum) => checksum,
-        Err(error) => {
-            tracing::error!(task_id, path = %path.display(), %error, "读取下载文件并计算摘要失败");
-            let task_error = TaskError {
-                code: "download_storage_failed".to_string(),
-                message: "下载文件校验失败".to_string(),
-            };
-            if let Err(persist_error) = manager
-                .mark_task_verification_failed(task_id, None, &task_error.message)
-                .await
-            {
-                tracing::warn!(
-                    task_id,
-                    error = %persist_error,
-                    "持久化摘要校验失败状态失败"
-                );
+    let actual_sha256 =
+        match sha256_file_with_progress(&path, registry, task_id, verification_total_bytes).await {
+            Ok(checksum) => checksum,
+            Err(error) => {
+                tracing::error!(task_id, error_kind = ?error.kind(), "读取下载文件并计算摘要失败");
+                let task_error = TaskError {
+                    code: "download_storage_failed".to_string(),
+                    message: "下载文件校验失败".to_string(),
+                };
+                fail_verification(manager, registry, task_id, task_error, None).await;
+                return;
             }
-            finish_task_error(registry, task_id, task_error).await;
-            return;
-        }
-    };
+        };
 
     if !actual_sha256.eq_ignore_ascii_case(&identity.checksum) {
         tracing::warn!(
@@ -659,17 +714,7 @@ async fn verify_task(
             code: "checksum_mismatch".to_string(),
             message: "下载文件摘要与请求摘要不一致".to_string(),
         };
-        if let Err(persist_error) = manager
-            .mark_task_verification_failed(task_id, Some(&actual_sha256), &task_error.message)
-            .await
-        {
-            tracing::warn!(
-                task_id,
-                error = %persist_error,
-                "持久化摘要不匹配状态失败"
-            );
-        }
-        finish_task_error(registry, task_id, task_error).await;
+        fail_verification(manager, registry, task_id, task_error, Some(&actual_sha256)).await;
         return;
     }
 
@@ -700,7 +745,23 @@ async fn verify_task(
     task.error = None;
 }
 
-async fn begin_verification(registry: &TaskRegistry, task_id: i64) -> bool {
+async fn fail_verification(
+    manager: &DownloadManager,
+    registry: &TaskRegistry,
+    task_id: i64,
+    task_error: TaskError,
+    actual_sha256: Option<&str>,
+) {
+    if let Err(persist_error) = manager
+        .mark_task_verification_failed(task_id, actual_sha256, &task_error.message)
+        .await
+    {
+        tracing::warn!(task_id, error = %persist_error, "持久化下载校验失败状态失败");
+    }
+    finish_task_error(registry, task_id, task_error).await;
+}
+
+async fn begin_verification(registry: &TaskRegistry, task_id: i64, total_bytes: u64) -> bool {
     let mut tasks = registry.lock().await;
     let Some(task) = tasks.get_mut(&task_id) else {
         return false;
@@ -712,7 +773,55 @@ async fn begin_verification(registry: &TaskRegistry, task_id: i64) -> bool {
         return false;
     }
     task.status = DownloadTaskState::Verifying;
+    task.verification_completed_bytes = 0;
+    task.verification_total_bytes = Some(total_bytes);
     true
+}
+
+async fn sha256_file_with_progress(
+    path: &FilePath,
+    registry: &TaskRegistry,
+    task_id: i64,
+    total_bytes: u64,
+) -> std::io::Result<String> {
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut completed_bytes = 0_u64;
+    let mut published_bytes = 0_u64;
+    loop {
+        let read = tokio::time::timeout(VERIFICATION_READ_STALL_TIMEOUT, file.read(&mut buffer))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "模型文件校验读取进度超过 120 秒未前进",
+                )
+            })??;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        completed_bytes = completed_bytes.saturating_add(read as u64);
+        if completed_bytes.saturating_sub(published_bytes) >= VERIFICATION_PROGRESS_BYTES
+            || completed_bytes >= total_bytes
+        {
+            let mut tasks = registry.lock().await;
+            if let Some(task) = tasks.get_mut(&task_id) {
+                if task.status == DownloadTaskState::Verifying {
+                    task.verification_completed_bytes = completed_bytes.min(total_bytes);
+                }
+            }
+            published_bytes = completed_bytes;
+        }
+    }
+    if completed_bytes != total_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "模型文件大小在校验时发生变化",
+        ));
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
 async fn finish_task_error(registry: &TaskRegistry, task_id: i64, error: TaskError) {
@@ -745,6 +854,9 @@ fn task_error_from_download(error: &DownloadError) -> TaskError {
         | DownloadError::InvalidRecord(_)
         | DownloadError::Compensation { .. }
         | DownloadError::InvalidUrl(_)
+        | DownloadError::DnsResolutionFailed(_)
+        | DownloadError::UnsafeTargetAddress
+        | DownloadError::DirectoryIo { .. }
         | DownloadError::InvalidDirectory(_)
         | DownloadError::InvalidFilename
         | DownloadError::TaskNotCancellable(_) => (
@@ -996,32 +1108,88 @@ fn safe_path_segment(value: &str) -> String {
     }
 }
 
-async fn sha256_file(path: &FilePath) -> std::io::Result<String> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("sha256:{:x}", hasher.finalize()))
-}
-
 #[expect(
     clippy::cognitive_complexity,
     reason = "下载器错误需要按稳定公开错误码分组，避免向客户端泄露内部错误"
 )]
-fn download_error_response(error: DownloadError) -> Response {
+fn download_error_response(error: DownloadError, request: &ValidatedDownload) -> Response {
     match error {
-        DownloadError::InvalidUrl(_) | DownloadError::InvalidDirectory(_) => {
-            tracing::debug!(%error, "模型下载请求未通过下载器校验");
+        DownloadError::InvalidUrl(_) => {
+            tracing::warn!(
+                model = %request.model,
+                source = request.source.as_str(),
+                revision = %request.revision,
+                variant_id = %request.variant_id,
+                error_kind = "invalid_download_url",
+                "模型文件地址格式未通过下载器校验"
+            );
             error_response(
                 StatusCode::BAD_REQUEST,
-                "invalid_download_request",
-                "下载地址或目录无效",
+                "invalid_download_url",
+                "模型文件地址格式无效，请重新选择模型后重试",
+            )
+        }
+        DownloadError::DnsResolutionFailed(_) => {
+            tracing::warn!(
+                model = %request.model,
+                source = request.source.as_str(),
+                revision = %request.revision,
+                variant_id = %request.variant_id,
+                error_kind = "download_dns_failed",
+                "模型下载域名解析失败"
+            );
+            error_response(
+                StatusCode::BAD_GATEWAY,
+                "download_dns_failed",
+                "无法连接模型仓库，请检查网络或 DNS 后重试",
+            )
+        }
+        DownloadError::UnsafeTargetAddress => {
+            tracing::warn!(
+                model = %request.model,
+                source = request.source.as_str(),
+                revision = %request.revision,
+                variant_id = %request.variant_id,
+                error_kind = "download_target_blocked",
+                "模型下载地址被安全策略拦截"
+            );
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "download_target_blocked",
+                "模型下载地址未通过安全检查，请联系支持人员",
+            )
+        }
+        DownloadError::InvalidDirectory(_) => {
+            tracing::warn!(
+                model = %request.model,
+                source = request.source.as_str(),
+                revision = %request.revision,
+                variant_id = %request.variant_id,
+                error_kind = "download_storage_path_invalid",
+                "BurnCloud 本机模型目录路径无效"
+            );
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "download_storage_path_invalid",
+                "BurnCloud 模型目录路径无效，请检查用户数据目录设置",
+            )
+        }
+        DownloadError::DirectoryIo { operation, source } => {
+            tracing::warn!(
+                model = %request.model,
+                source = request.source.as_str(),
+                revision = %request.revision,
+                variant_id = %request.variant_id,
+                directory_operation = operation,
+                io_kind = ?source.kind(),
+                os_error_code = source.raw_os_error(),
+                error_kind = "download_storage_unavailable",
+                "BurnCloud 本机模型目录文件系统操作失败"
+            );
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "download_storage_unavailable",
+                "BurnCloud 模型目录无法访问，请检查磁盘空间和文件夹权限",
             )
         }
         DownloadError::InvalidFilename => {
@@ -1032,8 +1200,9 @@ fn download_error_response(error: DownloadError) -> Response {
                 "下载文件名无效",
             )
         }
-        error => {
-            tracing::warn!(%error, "模型文件下载失败");
+        _ => {
+            // 执行器错误链可能带入外部重定向信息；响应和普通日志都使用固定类别。
+            tracing::warn!(error_kind = "download_failed", "模型文件下载失败");
             error_response(
                 StatusCode::BAD_GATEWAY,
                 "download_failed",

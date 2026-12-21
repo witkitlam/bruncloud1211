@@ -193,34 +193,7 @@ async fn monitor_task(
     validate_executor_target(&task, executor_task_id, &snapshot)?;
     match status {
         ExecutorStatus::Error => {
-            let error = task
-                .error_message
-                .as_deref()
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or("edl 下载任务失败");
-            if snapshot.retry_count < MAX_RETRIES && is_retryable_error(error) {
-                match retry_task(executor, db, states, task_lock, &snapshot, &task).await {
-                    Ok(()) => Ok(()),
-                    Err(retry_error) => {
-                        tracing::error!(
-                            task_id,
-                            retry = snapshot.retry_count + 1,
-                            error_chain = %error_chain_for_log(&retry_error),
-                            "edl 下载任务重试失败"
-                        );
-                        settle_task(task_lock, db, states, task_id, Err(retry_error)).await
-                    }
-                }
-            } else {
-                settle_task(
-                    task_lock,
-                    db,
-                    states,
-                    task_id,
-                    Err(DownloadError::Failed(error.to_string())),
-                )
-                .await
-            }
+            handle_executor_error(executor, db, states, task_lock, &snapshot, &task).await
         }
         ExecutorStatus::Completed => {
             persist_progress(
@@ -258,6 +231,59 @@ async fn monitor_task(
             .await
         }
     }
+}
+
+async fn handle_executor_error(
+    executor: &ExecutorRuntime,
+    db: &burncloud_database_sys::DownloadDB,
+    states: &Mutex<std::collections::HashMap<i64, TaskRuntimeState>>,
+    task_lock: &Mutex<()>,
+    snapshot: &TaskMonitorSnapshot,
+    task: &ExecutorTaskStatus,
+) -> Result<()> {
+    let error = task
+        .error_message
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or("edl 下载任务失败");
+    if snapshot.retry_count < MAX_RETRIES && is_retryable_error(error) {
+        return match retry_task(executor, db, states, task_lock, snapshot, task).await {
+            Ok(()) => Ok(()),
+            Err(retry_error) => {
+                tracing::error!(
+                    task_id = snapshot.task_id,
+                    retry = snapshot.retry_count + 1,
+                    error_chain = %error_chain_for_log(&retry_error),
+                    "edl 下载任务重试失败"
+                );
+                let safe_message = safe_executor_failure_message(&retry_error.to_string());
+                settle_task(
+                    task_lock,
+                    db,
+                    states,
+                    snapshot.task_id,
+                    Err(DownloadError::Failed(safe_message)),
+                )
+                .await
+            }
+        };
+    }
+
+    let (error_kind, http_status) = executor_failure_kind(error);
+    tracing::warn!(
+        task_id = snapshot.task_id,
+        error_kind,
+        http_status,
+        "edl 报告模型下载失败"
+    );
+    settle_task(
+        task_lock,
+        db,
+        states,
+        snapshot.task_id,
+        Err(DownloadError::Failed(safe_executor_failure_message(error))),
+    )
+    .await
 }
 
 async fn persist_progress(
@@ -698,6 +724,47 @@ fn http_status_code(message: &str) -> Option<u16> {
         }
     }
     None
+}
+
+fn executor_failure_kind(message: &str) -> (&'static str, Option<u16>) {
+    let lower = message.to_ascii_lowercase();
+    match http_status_code(&lower) {
+        Some(status @ (401 | 403)) => ("upstream_access_denied", Some(status)),
+        Some(404) => ("upstream_file_not_found", Some(404)),
+        Some(408) => ("upstream_timeout", Some(408)),
+        Some(429) => ("upstream_rate_limited", Some(429)),
+        Some(status) if (500..600).contains(&status) => ("upstream_server_error", Some(status)),
+        Some(status) => ("upstream_http_error", Some(status)),
+        None => {
+            if lower.contains("timed out") || lower.contains("timeout") {
+                ("network_timeout", None)
+            } else if lower.contains("connection") || lower.contains("dns") {
+                ("network_connection", None)
+            } else {
+                ("executor_failure", None)
+            }
+        }
+    }
+}
+
+fn safe_executor_failure_message(message: &str) -> String {
+    match executor_failure_kind(message) {
+        ("upstream_access_denied", Some(status)) => {
+            format!("模型仓库拒绝了下载请求（HTTP {status}），请检查所选文件或稍后重试")
+        }
+        ("upstream_file_not_found", Some(_)) => {
+            "模型仓库中找不到所选文件，请重新解析模型文件".into()
+        }
+        ("upstream_timeout", Some(_)) | ("network_timeout", _) => {
+            "连接模型仓库超时，请检查网络后重试".into()
+        }
+        ("upstream_rate_limited", Some(_)) => "模型仓库请求较多，请稍后重试".into(),
+        ("upstream_server_error", Some(status)) | ("upstream_http_error", Some(status)) => {
+            format!("模型仓库暂时无法提供文件（HTTP {status}），请稍后重试")
+        }
+        ("network_connection", _) => "无法连接模型仓库，请检查网络后重试".into(),
+        _ => "模型文件下载失败，请查看 BurnCloud 日志中的错误分类".into(),
+    }
 }
 
 fn is_missing_executor_task(error: &DownloadError) -> bool {

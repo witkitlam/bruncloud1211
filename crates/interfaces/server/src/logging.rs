@@ -37,6 +37,8 @@ pub fn init_logging() -> Vec<WorkerGuard> {
     guards.push(g);
     let (router_nb, g) = file_appender(&log_dir, "router", max_files);
     guards.push(g);
+    let (download_nb, g) = file_appender(&log_dir, "download", max_files);
+    guards.push(g);
 
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(env_filter))
@@ -63,6 +65,12 @@ pub fn init_logging() -> Vec<WorkerGuard> {
                 .with_writer(router_nb)
                 .with_ansi(false)
                 .with_filter(module_filter("burncloud_router")),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(download_nb)
+                .with_ansi(false)
+                .with_filter(module_filter("burncloud_download")),
         );
 
     tracing::subscriber::set_global_default(subscriber).ok();

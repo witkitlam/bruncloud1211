@@ -11,6 +11,149 @@ use serde_json::json;
 
 const CHECKSUM: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+#[tokio::test]
+async fn sha256_verification_publishes_real_file_progress() {
+    let temp = tempfile::tempdir().expect("临时目录");
+    let path = temp.path().join("model.gguf");
+    let contents = vec![b'x'; 16 * 1024 * 1024 + 32];
+    tokio::fs::write(&path, &contents)
+        .await
+        .expect("写入校验文件");
+    let task_id = i64::MAX - 11;
+    let identity = validate_request(request(
+        DownloadSource::HfMirror,
+        "Qwen/Qwen3-4B-GGUF",
+        "main",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        CHECKSUM,
+    ))
+    .expect("固定下载身份有效");
+    let registry = Arc::new(Mutex::new(HashMap::new()));
+    assert!(register_task(&registry, task_id, identity, ManagerTaskStatus::Verifying).await);
+    let total_bytes = contents.len() as u64;
+    assert!(begin_verification(&registry, task_id, total_bytes).await);
+
+    let actual = Box::pin(sha256_file_with_progress(
+        &path,
+        &registry,
+        task_id,
+        total_bytes,
+    ))
+    .await
+    .expect("模型摘要应完成");
+    let expected = format!("sha256:{:x}", Sha256::digest(&contents));
+    assert_eq!(actual, expected);
+    let tasks = registry.lock().await;
+    let state = tasks.get(&task_id).expect("校验任务状态保留");
+    assert_eq!(state.verification_completed_bytes, total_bytes);
+    assert_eq!(state.verification_total_bytes, Some(total_bytes));
+}
+
+#[tokio::test]
+async fn current_download_status_requires_a_matching_live_task_identity() {
+    let task_id = i64::MAX - 12;
+    let identity = validate_request(request(
+        DownloadSource::HfMirror,
+        "Qwen/Qwen3-4B-GGUF",
+        "main",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        CHECKSUM,
+    ))
+    .expect("固定下载身份有效");
+    assert!(
+        register_task(
+            task_registry(),
+            task_id,
+            identity,
+            ManagerTaskStatus::Verifying
+        )
+        .await
+    );
+
+    let record = CatalogDownload {
+        task_id,
+        variant_id: "Qwen3-4B-Q4_K_M.gguf".into(),
+        artifact_uri: "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+            .into(),
+        checksum: CHECKSUM.into(),
+        total_bytes: 1,
+        status: ManagerTaskStatus::Verifying,
+        local_path: None,
+        actual_sha256: None,
+    };
+    assert!(
+        download_task_is_active(task_id, "Qwen/Qwen3-4B-GGUF", "hf-mirror", "main", &record).await
+    );
+    let mismatched_record = CatalogDownload {
+        variant_id: "other-Q4_K_M.gguf".into(),
+        ..record
+    };
+    assert!(
+        !download_task_is_active(
+            task_id,
+            "Qwen/Qwen3-4B-GGUF",
+            "hf-mirror",
+            "main",
+            &mismatched_record
+        )
+        .await
+    );
+    task_registry().lock().await.remove(&task_id);
+}
+
+#[tokio::test]
+async fn download_preflight_errors_keep_their_actual_category() {
+    let context = validate_request(request(
+        DownloadSource::HfMirror,
+        "Qwen/Qwen3-4B-GGUF",
+        "main",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "https://hf-mirror.com/Qwen/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+        CHECKSUM,
+    ))
+    .expect("固定下载身份有效");
+    for (error, expected_code, expected_status) in [
+        (
+            DownloadError::InvalidUrl("URL 格式无效".into()),
+            "invalid_download_url",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DownloadError::DnsResolutionFailed("DNS 查询失败".into()),
+            "download_dns_failed",
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            DownloadError::UnsafeTargetAddress,
+            "download_target_blocked",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DownloadError::InvalidDirectory("目录不可用".into()),
+            "download_storage_path_invalid",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DownloadError::DirectoryIo {
+                operation: "create_model_root",
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            },
+            "download_storage_unavailable",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        let response = download_error_response(error, &context);
+        assert_eq!(response.status(), expected_status);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("错误响应体可读");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("错误响应为 JSON");
+        assert_eq!(value["error"]["code"], expected_code);
+    }
+}
+
 fn request(
     source: DownloadSource,
     model: &str,
@@ -402,7 +545,7 @@ async fn repeated_requests_claim_only_one_verifier() {
         register_task(&registry, 1, identity, ManagerTaskStatus::Downloading)
     );
     assert_ne!(left, right);
-    assert!(begin_verification(&registry, 1).await);
+    assert!(begin_verification(&registry, 1, 10).await);
     let tasks = registry.lock().await;
     assert_eq!(
         effective_task_state(
@@ -434,6 +577,8 @@ async fn cancelling_an_already_cancelled_task_returns_idempotent_decision() {
             final_path: None,
             actual_sha256: None,
             cancel_requested: false,
+            verification_completed_bytes: 0,
+            verification_total_bytes: None,
         },
     );
 

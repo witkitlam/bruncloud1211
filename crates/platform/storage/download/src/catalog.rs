@@ -140,6 +140,8 @@ pub async fn recover_existing_task(
 /// 一条完整变体身份的最新任务凭据；只有验证成功才返回路径和摘要。
 #[derive(Debug)]
 pub struct CatalogDownload {
+    /// 数据库内稳定的下载任务 ID；用于区分当前进程任务与重启后遗留状态。
+    pub task_id: i64,
     /// 真实仓库的文件名（含子目录）。
     pub variant_id: String,
     /// 下载请求的原始工件地址。
@@ -353,6 +355,7 @@ async fn catalog_downloads_internal(
             }
         }
         downloads.push(CatalogDownload {
+            task_id: row.id,
             variant_id,
             artifact_uri,
             checksum,

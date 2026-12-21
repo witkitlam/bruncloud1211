@@ -1490,7 +1490,7 @@ fn generate_schemas() -> serde_json::Value {
                     "type": "object",
                     "required": ["code", "message"],
                     "properties": {
-                        "code": {"type": "string", "enum": ["invalid_download_request", "download_storage_failed", "download_failed", "download_service_unavailable", "invalid_download_task_id", "download_task_not_found", "download_task_not_cancellable"]},
+                        "code": {"type": "string", "enum": ["invalid_download_request", "invalid_download_url", "download_dns_failed", "download_target_blocked", "download_storage_path_invalid", "download_storage_unavailable", "download_storage_failed", "download_failed", "download_service_unavailable", "invalid_download_task_id", "download_task_not_found", "download_task_not_cancellable"]},
                         "message": {"type": "string"}
                     }
                 }

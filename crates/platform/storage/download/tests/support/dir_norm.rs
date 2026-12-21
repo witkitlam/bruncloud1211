@@ -50,6 +50,24 @@ async fn user_data_directory_stays_inside_its_model_root() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[tokio::test]
+async fn model_root_filesystem_failures_keep_a_safe_operation_and_os_category() {
+    let temporary = tempfile::tempdir().expect("临时目录");
+    let blocked_root = temporary.path().join("模型根目录");
+    std::fs::write(&blocked_root, b"not a directory").expect("创建阻塞文件");
+
+    let error = normalize_download_dir_under("models/Qwen", &blocked_root)
+        .await
+        .expect_err("文件不能作为模型目录");
+    match error {
+        crate::error::DownloadError::DirectoryIo { operation, source } => {
+            assert_eq!(operation, "create_model_root");
+            assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+        }
+        error => panic!("预期 DirectoryIo，实际为 {error:?}"),
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn symbolic_link_cannot_escape_model_root() -> Result<(), Box<dyn std::error::Error>> {

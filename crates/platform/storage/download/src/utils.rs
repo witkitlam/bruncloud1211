@@ -9,7 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use tokio::net::lookup_host;
 use url::Url;
 
-use crate::error::{DownloadError, Result};
+use crate::error::{directory_io, DownloadError, Result};
 
 /// 从模型文件 URL 中提取实际工件文件名；仓库页面链接保留仓库名行为。
 pub(super) fn extract_filename_from_url(url: &str) -> Option<String> {
@@ -54,21 +54,34 @@ pub(super) async fn validate_url(url: &str) -> Result<Url> {
         .port_or_known_default()
         .ok_or_else(|| DownloadError::InvalidUrl("URL 缺少有效端口".to_string()))?;
 
-    let addresses = match host.parse::<IpAddr>() {
+    let ip_literal = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>();
+    let addresses = match ip_literal {
         Ok(address) => vec![address],
         Err(_) => lookup_host((host, port))
             .await
-            .map_err(|error| DownloadError::InvalidUrl(format!("DNS 查询失败：{error}")))?
+            .map_err(|error| DownloadError::DnsResolutionFailed(error.to_string()))?
             .map(|address| address.ip())
             .collect(),
     };
-    if addresses.is_empty() || addresses.iter().any(is_non_public_address) {
-        return Err(DownloadError::InvalidUrl(
-            "目标地址不能是回环、私有或链路本地地址".to_string(),
-        ));
-    }
+    validate_resolved_addresses(&addresses)?;
     parsed.set_fragment(None);
     Ok(parsed)
+}
+
+fn validate_resolved_addresses(addresses: &[IpAddr]) -> Result<()> {
+    if addresses.is_empty() {
+        return Err(DownloadError::DnsResolutionFailed(
+            "DNS 查询未返回地址".to_string(),
+        ));
+    }
+    if addresses.iter().any(is_non_public_address) {
+        return Err(DownloadError::UnsafeTargetAddress);
+    }
+    Ok(())
 }
 
 pub(super) async fn normalize_download_dir(dir: &str) -> Result<PathBuf> {
@@ -103,10 +116,10 @@ fn validate_model_data_dir(directory: PathBuf) -> Result<PathBuf> {
 async fn normalize_download_dir_under(dir: &str, models_dir: &Path) -> Result<PathBuf> {
     tokio::fs::create_dir_all(models_dir)
         .await
-        .map_err(|error| DownloadError::InvalidDirectory(error.to_string()))?;
+        .map_err(|error| directory_io("create_model_root", error))?;
     let models_dir = tokio::fs::canonicalize(models_dir)
         .await
-        .map_err(|error| DownloadError::InvalidDirectory(error.to_string()))?;
+        .map_err(|error| directory_io("resolve_model_root", error))?;
 
     let requested = Path::new(dir);
     let candidate = if requested.is_absolute() {
@@ -135,10 +148,10 @@ async fn normalize_download_dir_under(dir: &str, models_dir: &Path) -> Result<Pa
 
     tokio::fs::create_dir_all(&candidate)
         .await
-        .map_err(|error| DownloadError::InvalidDirectory(error.to_string()))?;
+        .map_err(|error| directory_io("create_variant_directory", error))?;
     let candidate = tokio::fs::canonicalize(candidate)
         .await
-        .map_err(|error| DownloadError::InvalidDirectory(error.to_string()))?;
+        .map_err(|error| directory_io("resolve_variant_directory", error))?;
     if !candidate.starts_with(&models_dir) {
         return Err(DownloadError::InvalidDirectory(
             "目录解析后超出用户数据目录的 models 子目录".to_string(),
@@ -299,7 +312,7 @@ async fn ensure_existing_path_inside(root: &Path, candidate: &Path) -> Result<()
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 let resolved = tokio::fs::canonicalize(&current)
                     .await
-                    .map_err(|error| DownloadError::InvalidDirectory(error.to_string()))?;
+                    .map_err(|error| directory_io("resolve_model_directory_link", error))?;
                 if !resolved.starts_with(root) {
                     return Err(DownloadError::InvalidDirectory(
                         "目录符号链接指向可执行文件同级 models 子目录之外".to_string(),
@@ -309,7 +322,7 @@ async fn ensure_existing_path_inside(root: &Path, candidate: &Path) -> Result<()
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
-                return Err(DownloadError::InvalidDirectory(error.to_string()));
+                return Err(directory_io("inspect_model_directory", error));
             }
         }
     }

@@ -485,6 +485,33 @@ fn apply_catalog_record(variant: &mut StatusVariant, records: &[CatalogDownload]
     }
 }
 
+async fn reconcile_download_records(records: &mut [CatalogDownload], resource: &ModelResource) {
+    for record in records {
+        if !matches!(
+            record.status,
+            DownloadTaskStatus::Queued
+                | DownloadTaskStatus::Downloading
+                | DownloadTaskStatus::Verifying
+        ) {
+            continue;
+        }
+        let active = crate::api::download_task_is_active(
+            record.task_id,
+            &resource.model,
+            resource.source.as_str(),
+            &resource.revision,
+            record,
+        )
+        .await;
+        if !active {
+            // 下载管理器不恢复数据库中的运行中任务；没有当前进程任务的记录不能继续卡在进行中。
+            record.status = DownloadTaskStatus::Failed;
+            record.local_path = None;
+            record.actual_sha256 = None;
+        }
+    }
+}
+
 fn artifact_rank(status: ArtifactStatus) -> u8 {
     match status {
         ArtifactStatus::NotDownloaded => 0,
@@ -530,7 +557,13 @@ async fn catalog_variants(
                     Some(status_variant)
                 })
                 .collect::<Vec<_>>();
-            variants.sort_by(|left, right| left.id.cmp(&right.id));
+            variants.sort_by(|left, right| {
+                crate::api::model_resolution::quantization_preference(&left.quantization)
+                    .cmp(&crate::api::model_resolution::quantization_preference(
+                        &right.quantization,
+                    ))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
             let downloadable = !variants.is_empty();
             Ok(CatalogVariants {
                 variants,
@@ -658,7 +691,13 @@ fn local_fallback_variants(
             .clone_from(&record.actual_sha256);
         variants.push(status_variant);
     }
-    variants.sort_by(|left, right| left.id.cmp(&right.id));
+    variants.sort_by(|left, right| {
+        crate::api::model_resolution::quantization_preference(&left.quantization)
+            .cmp(&crate::api::model_resolution::quantization_preference(
+                &right.quantization,
+            ))
+            .then_with(|| left.id.cmp(&right.id))
+    });
     Ok(variants)
 }
 
@@ -747,7 +786,7 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
     };
     let identity_status = preset.map(|item| item.identity_status);
 
-    let records = match &state.database {
+    let mut records = match &state.database {
         Some(database) => {
             let result = if query.local_only {
                 catalog_downloads_local(
@@ -783,6 +822,7 @@ async fn status(State(state): State<Arc<AppState>>, Query(query): Query<StatusQu
         }
         None => Vec::new(),
     };
+    reconcile_download_records(&mut records, &resource).await;
     if query.local_only {
         return local_status_response(&state, &resource, &url, identity_status, preset, &records)
             .await;

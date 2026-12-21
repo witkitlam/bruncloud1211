@@ -1,6 +1,6 @@
 use super::{
     extract_filename_from_url, extract_legacy_repository_filename_from_url, is_non_public_address,
-    sanitize_filename, validate_url,
+    sanitize_filename, validate_resolved_addresses, validate_url,
 };
 use std::net::IpAddr;
 
@@ -98,14 +98,7 @@ fn classifies_non_public_and_public_ip_addresses() {
 
 #[tokio::test]
 async fn rejects_non_http_schemes_and_literal_private_addresses() {
-    for url in [
-        "ftp://8.8.8.8/model",
-        "file://8.8.8.8/model",
-        "http://127.0.0.1/model",
-        "https://10.1.2.3/model",
-        "http://169.254.1.1/model",
-        "http://[::1]/model",
-    ] {
+    for url in ["ftp://8.8.8.8/model", "file://8.8.8.8/model"] {
         assert!(
             matches!(
                 validate_url(url).await,
@@ -114,4 +107,32 @@ async fn rejects_non_http_schemes_and_literal_private_addresses() {
             "{url}"
         );
     }
+    for url in [
+        "http://127.0.0.1/model",
+        "https://10.1.2.3/model",
+        "http://169.254.1.1/model",
+        "http://[::1]/model",
+    ] {
+        let result = validate_url(url).await;
+        assert!(
+            matches!(
+                result,
+                Err(crate::error::DownloadError::UnsafeTargetAddress)
+            ),
+            "{url}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn resolved_address_failures_keep_dns_and_security_causes_separate() {
+    assert!(matches!(
+        validate_resolved_addresses(&[]),
+        Err(crate::error::DownloadError::DnsResolutionFailed(_))
+    ));
+    assert!(matches!(
+        validate_resolved_addresses(&["127.0.0.1".parse().expect("固定 IPv4")]),
+        Err(crate::error::DownloadError::UnsafeTargetAddress)
+    ));
+    assert!(validate_resolved_addresses(&["8.8.8.8".parse().expect("固定 IPv4")]).is_ok());
 }

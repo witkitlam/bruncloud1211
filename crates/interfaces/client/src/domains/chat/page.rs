@@ -620,20 +620,34 @@ fn PreparationCard(preparation: Preparation, state: Signal<ChatState>) -> Elemen
                         }
                     }
                 }
-                if matches!(stage, PreparationStage::Detecting | PreparationStage::Downloading) {
+                if matches!(stage, PreparationStage::Detecting | PreparationStage::Downloading | PreparationStage::Verifying) {
                     div { class: "chat-preparation-progress",
                         if let Some(percent) = progress {
                             progress { max: 100, value: percent, aria_label: format!("进度：{}", stage.label()) }
                             span {
-                                if stage == PreparationStage::Downloading {
+                                if matches!(stage, PreparationStage::Downloading | PreparationStage::Verifying) {
                                     if let Some(total) = total_size.as_deref() {
-                                        "{percent:.1}% · {completed_size} / {total}"
+                                        if stage == PreparationStage::Verifying {
+                                            "已校验 {percent:.1}% · {completed_size} / {total}"
+                                        } else {
+                                            "已下载 {percent:.1}% · {completed_size} / {total}"
+                                        }
                                     } else {
-                                        "{percent:.1}% · {completed_size}"
+                                        if stage == PreparationStage::Verifying {
+                                            "已校验 {percent:.1}% · {completed_size}"
+                                        } else {
+                                            "已下载 {percent:.1}% · {completed_size}"
+                                        }
                                     }
                                 } else { "{percent:.0}%" }
                             }
-                        } else { progress { aria_label: "下载进行中" } span { "已接收 {completed_size}" } }
+                        } else if stage == PreparationStage::Verifying {
+                            progress { aria_label: "模型校验进行中" }
+                            span { "正在校验本机模型文件" }
+                        } else {
+                            progress { aria_label: "下载进行中" }
+                            span { "已接收 {completed_size}" }
+                        }
                     }
                 }
                 if stage == PreparationStage::SelectingVariant {

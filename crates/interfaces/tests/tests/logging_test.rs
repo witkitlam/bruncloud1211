@@ -81,6 +81,7 @@ fn test_log_file_creation() {
     tracing::info!(target: "burncloud_service", "file_creation_service");
     tracing::info!(target: "burncloud_database", "file_creation_database");
     tracing::info!(target: "burncloud_router", "file_creation_router");
+    tracing::warn!(target: "burncloud_download::monitor", "file_creation_download");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
@@ -90,13 +91,13 @@ fn test_log_file_creation() {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
 
-        if entries.len() >= 4 {
+        if entries.len() >= 5 {
             break;
         }
 
         if std::time::Instant::now() > deadline {
             panic!(
-                "expected 4 log files, found {}: {:?}",
+                "expected 5 log files, found {}: {:?}",
                 entries.len(),
                 entries
             );
@@ -105,7 +106,7 @@ fn test_log_file_creation() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    let valid_prefixes = ["server", "service", "database", "router"];
+    let valid_prefixes = ["server", "service", "database", "router", "download"];
     for entry in std::fs::read_dir(dir)
         .expect("failed to read log dir")
         .flatten()
@@ -116,4 +117,5 @@ fn test_log_file_creation() {
             .any(|p| name.starts_with(p) && name.ends_with(".log"));
         assert!(valid, "unexpected log file name: {}", name);
     }
+    assert!(wait_for_file_content(dir, "file_creation_download"));
 }

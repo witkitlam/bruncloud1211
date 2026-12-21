@@ -32,6 +32,7 @@ pub mod log;
 mod model_deployments;
 pub(crate) use model_deployments::{recover_incomplete_deployments, LOCAL_OWNER_ID};
 mod model_download;
+pub(crate) use model_download::download_task_is_active;
 pub(crate) mod model_resolution;
 // 声明 monitor 子模块（公开）：监控相关路由
 pub mod monitor;

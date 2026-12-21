@@ -2097,17 +2097,24 @@ impl ChatState {
                 }
             }
             PreparationEvent::Downloaded if p.stage == PreparationStage::Downloading => {
-                // 下载器完成事件是校验阶段的唯一边界；进度快照可能来自较早的轮询，
-                // 不能因为一次暂时落后的 completed_bytes 阻断摘要校验。
-                p.completed_bytes = p.total_bytes.unwrap_or(p.completed_bytes);
+                // 传输和摘要校验各自从 0 开始计进度，避免把“已下载 100%”误显示成校验完成。
+                p.completed_bytes = 0;
                 p.stage = PreparationStage::Verifying;
                 true
             }
             PreparationEvent::DownloadProgress { completed, total }
                 if p.stage == PreparationStage::Verifying =>
             {
-                // 校验阶段不再修改下载进度，但允许合法的迟到快照通过，避免轮询竞态误报非法状态。
-                total.is_none_or(|total| total > 0 && *completed <= total)
+                if total.is_some_and(|size| size == 0 || *completed > size) {
+                    false
+                } else {
+                    p.completed_bytes = p.completed_bytes.max(*completed);
+                    p.total_bytes = p
+                        .total_bytes
+                        .max(*total)
+                        .map(|size| size.max(p.completed_bytes));
+                    true
+                }
             }
             PreparationEvent::Verified {
                 expected,
@@ -2133,6 +2140,7 @@ impl ChatState {
                 }
                 p.actual_digest = Some(actual.clone());
                 p.local_path = Some(path.clone());
+                p.completed_bytes = p.total_bytes.unwrap_or(p.completed_bytes);
                 // 下载已完成，不再对它发出远端取消请求。
                 p.download_task_id = None;
                 p.stage = if p.model.catalog_selection.is_some() {

@@ -219,7 +219,8 @@ impl DownloadManager {
     ///
     /// 此方法校验并登记任务后立即返回；调用方只需保存稳定 `task_id`。
     ///
-    /// `verification_required` 为 `true` 时，传输完成后等待调用方提交摘要校验结果。
+    /// `verification_required` 为 `true` 时，传输完成后等待调用方提交摘要校验结果；
+    /// 复用已成功任务前仍由上层按完整身份校验可信摘要，不复用遗留 `verifying` 记录。
     pub async fn start_download(
         &self,
         url: &str,
@@ -784,6 +785,9 @@ impl DownloadManager {
         let Some(record) = self.db.find_completed(url, directory, filename).await? else {
             return Ok(None);
         };
+        if record.status != "succeeded" {
+            return Ok(None);
+        }
         let Some(path) = record.final_path.as_deref() else {
             return Ok(None);
         };
@@ -1084,6 +1088,9 @@ fn log_settlement_result(
                 DownloadError::Transport(_) => "transport",
                 DownloadError::Io(_) => "io",
                 DownloadError::InvalidUrl(_) => "invalid_url",
+                DownloadError::DnsResolutionFailed(_) => "dns_resolution_failed",
+                DownloadError::UnsafeTargetAddress => "unsafe_target_address",
+                DownloadError::DirectoryIo { .. } => "directory_io",
                 DownloadError::InvalidDirectory(_) => "invalid_directory",
                 DownloadError::InvalidFilename => "invalid_filename",
                 DownloadError::Failed(_) => "download",

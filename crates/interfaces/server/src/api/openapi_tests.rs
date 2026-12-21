@@ -216,6 +216,11 @@ fn model_download_routes_match_the_task_snapshot_contract() {
         schemas["ModelDownloadErrorResponse"]["properties"]["error"]["properties"]["code"]["enum"],
         serde_json::json!([
             "invalid_download_request",
+            "invalid_download_url",
+            "download_dns_failed",
+            "download_target_blocked",
+            "download_storage_path_invalid",
+            "download_storage_unavailable",
             "download_storage_failed",
             "download_failed",
             "download_service_unavailable",

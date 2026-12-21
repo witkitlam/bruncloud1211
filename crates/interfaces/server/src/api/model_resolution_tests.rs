@@ -178,6 +178,8 @@ fn discovery_helpers_filter_paths_and_normalize_hashes() {
     assert_eq!(quantization_from_path("demo-q8_0.gguf"), "Q8_0");
     assert_eq!(quantization_from_path("demo-mxfp4.gguf"), "MXFP4");
     assert_eq!(quantization_from_path("demo.gguf"), "GGUF");
+    assert!(quantization_preference("Q4_K_M") < quantization_preference("F16"));
+    assert!(quantization_preference("F16") < quantization_preference("GGUF"));
     assert_eq!(
         normalize_sha256("sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
         Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
@@ -323,6 +325,38 @@ async fn modelscope_discovery_filters_invalid_artifacts_and_builds_direct_urls()
     assert!(manifest.variants[0].artifact_uri.contains("/resolve/"));
     assert!(!manifest.variants[0].artifact_uri.contains("/tree/"));
     assert_eq!(sizes, vec![("nested/model-Q4_K_M.gguf".into(), 1024)]);
+}
+
+#[tokio::test]
+async fn discovery_prioritizes_q4_k_m_without_discarding_other_variants() {
+    let preset = crate::model_selection::presets::find("qwen3-8b")
+        .expect("预置目录有效")
+        .expect("Qwen 预置存在");
+    let body = json!({
+        "Code": 200,
+        "Data": {
+            "Files": [
+                {"Path":"Qwen3-8B-F16.gguf", "Size":20 * 1024 * 1024 * 1024_u64, "Sha256":"b".repeat(64), "Type":"blob"},
+                {"Path":"Qwen3-8B-Q4_K_M.gguf", "Size":5 * 1024 * 1024 * 1024_u64, "Sha256":"a".repeat(64), "Type":"blob"}
+            ]
+        }
+    });
+    let (base, task) = mock_repository(StatusCode::OK, body.to_string()).await;
+    let result = discover_manifest_at(
+        &Client::new(),
+        ModelSource::ModelScope,
+        &base,
+        "Qwen/Qwen3-8B-GGUF",
+        "master",
+        Some(preset),
+    )
+    .await;
+    task.abort();
+
+    let (manifest, _) = result.expect("仓库清单应可解析");
+    assert_eq!(manifest.variants.len(), 2);
+    assert_eq!(manifest.variants[0].quantization, "Q4_K_M");
+    assert_eq!(manifest.variants[1].quantization, "F16");
 }
 
 #[tokio::test]
@@ -638,6 +672,7 @@ fn local_fallback_only_keeps_complete_verified_records_and_merged_requirements()
     let checksum = format!("sha256:{}", "a".repeat(64));
     let uri = format!("https://modelscope.cn/models/{model}/resolve/{revision}/{path}");
     let verified = || CatalogDownload {
+        task_id: 9_000_000_003,
         variant_id: path.into(),
         artifact_uri: uri.clone(),
         checksum: checksum.clone(),

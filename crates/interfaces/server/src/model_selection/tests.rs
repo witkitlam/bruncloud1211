@@ -53,6 +53,21 @@ async fn upstream(
                 Json(json!([{"type":"file","path":"model.safetensors","size":3,"lfs":{"oid":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}}])).into_response()
             };
         }
+        if path.contains("/multi/") {
+            return if is_modelscope_tree {
+                Json(json!({"Code":200,"Data":{"Files":[
+                    {"Path":"model-F16.gguf","Size":20,"Sha256":"b".repeat(64),"Type":"blob"},
+                    {"Path":"model-Q4_K_M.gguf","Size":5,"Sha256":"a".repeat(64),"Type":"blob"}
+                ]}}))
+                .into_response()
+            } else {
+                Json(json!([
+                    {"type":"file","path":"model-F16.gguf","size":20,"lfs":{"oid":"b".repeat(64)}},
+                    {"type":"file","path":"model-Q4_K_M.gguf","size":5,"lfs":{"oid":"a".repeat(64)}}
+                ]))
+                .into_response()
+            };
+        }
         return if is_modelscope_tree {
             Json(json!({"Code":200,"Data":{"Files":[{"Path":"model-Q4_K_M.gguf","Size":3,"Sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","Type":"blob"}]}})).into_response()
         } else {
@@ -759,6 +774,19 @@ async fn status_uses_preset_binding_and_reports_live_artifacts() {
 }
 
 #[tokio::test]
+async fn status_places_the_preferred_quantization_before_larger_f16_files() {
+    let h = Harness::new().await;
+    let value = h
+        .json("/api/models/status?model=org/multi&source=hf-mirror")
+        .await;
+    assert_eq!(value["variants"].as_array().expect("工件列表").len(), 2);
+    assert_eq!(value["variants"][0]["id"], "model-Q4_K_M.gguf");
+    assert_eq!(value["variants"][0]["quantization"], "Q4_K_M");
+    assert_eq!(value["variants"][1]["id"], "model-F16.gguf");
+    assert_eq!(value["variants"][1]["quantization"], "F16");
+}
+
+#[tokio::test]
 async fn alternate_gguf_presets_discover_files_and_create_direct_downloads() {
     let h = Harness::new().await;
     let presets = [
@@ -862,6 +890,7 @@ async fn catalog_fallback_requires_exact_success_receipt_and_keeps_unavailable_r
                        local_path: Option<String>,
                        actual_sha256: Option<String>,
                        total_bytes: u64| CatalogDownload {
+        task_id: 9_000_000_001,
         variant_id: variant_id.into(),
         artifact_uri,
         checksum,
@@ -941,6 +970,7 @@ async fn not_found_and_empty_remote_catalog_do_not_reuse_local_fallbacks() {
     let h = Harness::new().await;
     let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let record = CatalogDownload {
+        task_id: 9_000_000_002,
         variant_id: "model-Q4_K_M.gguf".into(),
         artifact_uri: "https://huggingface.co/org/missing/resolve/main/model-Q4_K_M.gguf".into(),
         checksum: format!("sha256:{hash}"),
@@ -1213,8 +1243,8 @@ async fn catalog_survives_restart_and_matches_current_remote_artifact() {
     );
     for (update, expected) in [
         ("", "downloaded"),
-        ("UPDATE sys_downloads SET status='downloading'", "downloading"),
-        ("UPDATE sys_downloads SET status='verifying'", "verifying"),
+        ("UPDATE sys_downloads SET status='downloading'", "failed"),
+        ("UPDATE sys_downloads SET status='verifying'", "failed"),
         ("UPDATE sys_downloads SET status='succeeded', actual_sha256=NULL", "failed"),
         ("UPDATE sys_downloads SET actual_sha256=checksum, final_path='nonexistent-file'", "failed"),
         ("UPDATE sys_downloads SET checksum='sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", "not_downloaded"),

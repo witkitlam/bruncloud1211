@@ -1,6 +1,23 @@
 //! 使用真实本地 HTTP 响应验证目录契约，不访问公网。
 use super::super::{model::ChatModel, preference::SavedModelPreference};
 use super::*;
+
+#[test]
+fn new_download_preflight_errors_keep_actionable_client_categories() {
+    for (code, expected_kind) in [
+        ("invalid_download_url", ErrorKind::InvalidParameter),
+        ("download_target_blocked", ErrorKind::InvalidParameter),
+        ("download_storage_path_invalid", ErrorKind::InvalidParameter),
+        ("download_dns_failed", ErrorKind::ExecutionFailed),
+        ("download_storage_unavailable", ErrorKind::ExecutionFailed),
+    ] {
+        let mapped = download_error(RemoteHardwareError {
+            code: code.into(),
+            message: "测试提示".into(),
+        });
+        assert_eq!(mapped.kind, expected_kind, "{code}");
+    }
+}
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -2045,7 +2062,8 @@ async fn download_model_polls_progress_and_verification_until_succeeded() {
     let service = download_task_server(vec![
         (202, task_response("queued", 0, Some(10), None, None)),
         (200, task_response("downloading", 5, Some(10), None, None)),
-        (200, task_response("verifying", 10, Some(10), None, None)),
+        (200, task_response("verifying", 3, Some(10), None, None)),
+        (200, task_response("verifying", 8, Some(10), None, None)),
         (
             200,
             task_response(
@@ -2115,6 +2133,14 @@ async fn download_model_polls_progress_and_verification_until_succeeded() {
                 total: Some(10),
             },
             PreparationEvent::Downloaded,
+            PreparationEvent::DownloadProgress {
+                completed: 3,
+                total: Some(10),
+            },
+            PreparationEvent::DownloadProgress {
+                completed: 8,
+                total: Some(10),
+            },
             PreparationEvent::Verified {
                 expected: DOWNLOAD_DIGEST.into(),
                 actual: DOWNLOAD_DIGEST.into(),
@@ -2123,11 +2149,12 @@ async fn download_model_polls_progress_and_verification_until_succeeded() {
         ]
     );
     let requests = service.requests.lock().expect("轮询请求");
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(requests[0].starts_with("POST /api/node/models/download"));
     assert!(requests[1].starts_with("GET /api/node/models/download/7"));
     assert!(requests[2].starts_with("GET /api/node/models/download/7"));
     assert!(requests[3].starts_with("GET /api/node/models/download/7"));
+    assert!(requests[4].starts_with("GET /api/node/models/download/7"));
 }
 
 #[tokio::test]

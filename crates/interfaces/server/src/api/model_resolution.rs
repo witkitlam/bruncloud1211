@@ -473,10 +473,16 @@ pub(crate) async fn discover_manifest_at(
         .iter()
         .map(|artifact| (artifact.path.clone(), artifact.size))
         .collect();
-    let variants = artifacts
+    let mut variants = artifacts
         .into_iter()
         .map(|artifact| build_variant(source, model, revision, artifact))
         .collect::<Result<Vec<_>, _>>()?;
+    // 先展示目录扫描表采用的常用 Q4_K_M；所有其他真实文件仍保留供用户选择。
+    variants.sort_by(|left, right| {
+        quantization_preference(&left.quantization)
+            .cmp(&quantization_preference(&right.quantization))
+            .then_with(|| left.id.cmp(&right.id))
+    });
     let mut manifest = ModelManifest {
         model_name: model.to_owned(),
         description: format!(
@@ -895,6 +901,32 @@ fn quantization_from_path(path: &str) -> String {
         .copied()
         .unwrap_or("GGUF")
         .into()
+}
+
+pub(crate) fn quantization_preference(value: &str) -> u8 {
+    if value.eq_ignore_ascii_case("Q4_K_M") {
+        0
+    } else if value.eq_ignore_ascii_case("Q4_K_S") {
+        1
+    } else if matches!(value.to_ascii_uppercase().as_str(), "Q4_0" | "Q4_1") {
+        2
+    } else if value.eq_ignore_ascii_case("Q5_K_M") {
+        3
+    } else if value.eq_ignore_ascii_case("Q5_K_S") {
+        4
+    } else if matches!(value.to_ascii_uppercase().as_str(), "Q5_0" | "Q5_1") {
+        5
+    } else if value.eq_ignore_ascii_case("Q6_K") {
+        6
+    } else if value.eq_ignore_ascii_case("Q8_0") {
+        7
+    } else if matches!(value.to_ascii_uppercase().as_str(), "F16" | "BF16" | "F32") {
+        20
+    } else if value.eq_ignore_ascii_case("GGUF") {
+        30
+    } else {
+        10
+    }
 }
 
 fn normalize_sha256(value: &str) -> Option<String> {

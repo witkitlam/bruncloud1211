@@ -136,6 +136,39 @@ async fn merges_runtime_progress_and_rejects_corrupt_persisted_bytes() -> Result
 }
 
 #[tokio::test]
+async fn persisted_verifying_record_without_runtime_owner_is_not_reused(
+) -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let model_root = temp.path().join("models");
+    std::fs::create_dir_all(&model_root)?;
+    let _restore = RestoreModelDataDirectory(std::env::var_os("BURNCLOUD_MODEL_DATA_DIR"));
+    std::env::set_var("BURNCLOUD_MODEL_DATA_DIR", &model_root);
+    let (database, store) = test_database(temp.path()).await?;
+    let directory = model_root.join("hf-mirror");
+    std::fs::create_dir_all(&directory)?;
+    let file = directory.join("model.gguf");
+    tokio::fs::write(&file, b"unverified fixture").await?;
+    let url = "https://example.invalid/model.gguf";
+    let task_id = store
+        .insert_task(url, &directory.to_string_lossy(), "model.gguf")
+        .await?;
+    store
+        .update_task_progress(task_id, "downloading", (18, 18, 0))
+        .await?;
+    store
+        .mark_completed(task_id, &file.to_string_lossy(), 18, 18, true)
+        .await?;
+    let manager = test_manager(store, Url::parse("http://127.0.0.1:1/jsonrpc")?)?;
+
+    assert!(manager
+        .find_reusable_record(url, &directory.to_string_lossy(), "model.gguf")
+        .await?
+        .is_none());
+    drop(database);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_persists_notifies_and_is_idempotent() -> Result<(), Box<dyn Error>> {
     let mut server = mockito::Server::new_async().await;
     let mock = server

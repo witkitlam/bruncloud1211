@@ -2084,6 +2084,10 @@ impl CatalogClient {
                 }
                 "verifying" => {
                     emit_downloaded(callback, downloaded_emitted);
+                    callback(PreparationEvent::DownloadProgress {
+                        completed: data.completed_bytes,
+                        total: data.total_bytes,
+                    });
                 }
                 "succeeded" => {
                     emit_downloaded(callback, downloaded_emitted);
@@ -3046,8 +3050,12 @@ fn download_error(error: RemoteHardwareError) -> ChatError {
         Operation::Initialize(PreparationStage::Downloading)
     };
     let kind = match error.code.as_str() {
-        "invalid_download_request" => ErrorKind::InvalidParameter,
+        "invalid_download_request"
+        | "invalid_download_url"
+        | "download_target_blocked"
+        | "download_storage_path_invalid" => ErrorKind::InvalidParameter,
         "checksum_mismatch" => ErrorKind::VerificationFailed,
+        "download_dns_failed" | "download_storage_unavailable" => ErrorKind::ExecutionFailed,
         "download_service_unavailable"
         | "download_failed"
         | "download_task_not_found"
