@@ -464,9 +464,46 @@ pub async fn start_desktop_server(
     port: u16,
     shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
+    let listener = bind_desktop_server(host, port).await?;
+    start_desktop_server_on_listener(listener, shutdown).await
+}
+
+/// 在启动桌面界面前预先绑定本机服务端口。
+///
+/// # 示例
+/// ```no_run
+/// # async fn example() -> anyhow::Result<()> {
+/// let listener = burncloud_server::bind_desktop_server("127.0.0.1", 3000).await?;
+/// # drop(listener); Ok(()) }
+/// ```
+///
+/// # 注意
+/// 地址已被占用时会在界面启动前返回错误，避免界面误连其他进程的服务。
+pub async fn bind_desktop_server(host: &str, port: u16) -> anyhow::Result<tokio::net::TcpListener> {
     node_test::validate_bind_host(host, node_test::enabled_from_env())?;
     let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    Ok(tokio::net::TcpListener::bind(addr).await?)
+}
+
+/// 在已成功绑定的本机端口上启动桌面服务。
+///
+/// # 示例
+/// ```no_run
+/// # async fn example() -> anyhow::Result<()> {
+/// let listener = burncloud_server::bind_desktop_server("127.0.0.1", 3000).await?;
+/// let (_shutdown, receiver) = tokio::sync::oneshot::channel();
+/// burncloud_server::start_desktop_server_on_listener(listener, receiver).await?;
+/// # Ok(()) }
+/// ```
+///
+/// # 注意
+/// 调用方应先通过 `bind_desktop_server` 获得监听器，再启动界面。
+pub async fn start_desktop_server_on_listener(
+    listener: tokio::net::TcpListener,
+    shutdown: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    let host = listener.local_addr()?.ip().to_string();
+    node_test::validate_bind_host(&host, node_test::enabled_from_env())?;
     start_server_on_listener_inner(listener, false, false, Some(shutdown)).await
 }
 
@@ -685,3 +722,7 @@ mod tests {
         assert_eq!(rendered, "InternalSecret([REDACTED])");
     }
 }
+
+#[cfg(test)]
+#[path = "desktop_listener_tests.rs"]
+mod desktop_listener_tests;

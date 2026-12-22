@@ -34,7 +34,7 @@ cargo run --no-default-features --bin burncloud -- terminal --stop
 
 终端启动的本机推理接口要求本机凭证。凭证保存在终端数据目录的权限受限文件中，不放入模型进程环境或启动参数；Router 会带凭证访问模型，直接无凭证访问模型接口会被拒绝。
 
-macOS Apple Silicon 的源码终端开发路径已用 Qwen3 4B 完成一次本机验证；普通用户安装包、Windows、Linux 和 Intel Mac 的原生使用尚未完成验收。当前命令是源码开发路径，不代表普通用户必须安装 Rust，也不代表安装包已经发布。
+此前记录曾把 macOS Apple Silicon 的源码终端路径标为 Qwen3 4B 本机验证；当前检查未能在 BurnCloud 模型目录中找到该文件，因此这条历史记录不能作为本轮 GUI、本机模型或 Router 验收证据。普通用户安装包、Windows、Linux 和 Intel Mac 的原生使用仍未完成验收。当前命令是源码开发路径，不代表普通用户必须安装 Rust，也不代表安装包已经发布。
 
 ## What is BurnCloud?
 
@@ -89,9 +89,14 @@ cargo run -- server
 # Current code routes `router` through the same run_async_server() path
 cargo run -- router
 
-# Desktop client on Windows; non-Windows prints server guidance
+# Desktop client on macOS and Windows; Linux prints server guidance
 cargo run -- client
+
+# Native desktop client on macOS and Windows; binds its local service before opening the window
+cargo run
 ```
+
+If the desktop service port is already in use, startup exits before opening the client window so it cannot silently attach to another process's service.
 
 Current defaults in source:
 

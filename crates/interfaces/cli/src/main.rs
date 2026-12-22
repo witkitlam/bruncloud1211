@@ -36,7 +36,7 @@ fn main() -> Result<()> {
     configure_default_log_directory()?;
 
     #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
-    if args.len() == 1 {
+    if args.len() == 1 || args.get(1).is_some_and(|command| command == "client") {
         configure_gui_data_directories(&burncloud_data_directory()?)?;
     }
 
@@ -54,34 +54,7 @@ fn main() -> Result<()> {
             // Native desktop application (no args).
             #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
             {
-                crate::cli::configure_local_runtime_auth()
-                    .context("Failed to configure local model authentication")?;
-                let rt = tokio::runtime::Runtime::new()
-                    .context("Failed to initialize the background server runtime")?;
-                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-                let server_thread = std::thread::spawn(move || {
-                    rt.block_on(async {
-                        let host =
-                            std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-                        let port = std::env::var("PORT")
-                            .unwrap_or_else(|_| {
-                                burncloud_common::constants::DEFAULT_PORT.to_string()
-                            })
-                            .parse()
-                            .unwrap_or(burncloud_common::constants::DEFAULT_PORT);
-                        burncloud_server::start_desktop_server(&host, port, shutdown_rx).await
-                    })
-                });
-                burncloud_client::launch_gui_with_tray_on_exit(move || {
-                    if shutdown_tx.send(()).is_err() {
-                        tracing::warn!("客户端退出时，本机服务已提前结束");
-                    }
-                    match server_thread.join() {
-                        Ok(Ok(())) => tracing::info!("本机服务及所属模型进程已关闭"),
-                        Ok(Err(error)) => tracing::error!(%error, "本机服务关闭失败"),
-                        Err(_) => tracing::error!("本机服务线程异常退出"),
-                    }
-                });
+                run_desktop_client()?;
             }
 
             #[cfg(not(all(feature = "desktop", any(windows, target_os = "macos"))))]
@@ -94,7 +67,7 @@ fn main() -> Result<()> {
             match subcommand.as_str() {
                 "client" => {
                     #[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
-                    burncloud_client::launch_gui_with_tray();
+                    run_desktop_client()?;
 
                     #[cfg(not(all(feature = "desktop", any(windows, target_os = "macos"))))]
                     {
@@ -350,6 +323,52 @@ fn ensure_runtime_secrets() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+fn run_desktop_client() -> Result<()> {
+    crate::cli::configure_local_runtime_auth()
+        .context("Failed to configure local model authentication")?;
+    let rt = tokio::runtime::Runtime::new()
+        .context("Failed to initialize the background server runtime")?;
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port = std::env::var("PORT")
+        .unwrap_or_else(|_| burncloud_common::constants::DEFAULT_PORT.to_string())
+        .parse()
+        .unwrap_or(burncloud_common::constants::DEFAULT_PORT);
+    let listener = rt
+        .block_on(burncloud_server::bind_desktop_server(&host, port))
+        .with_context(|| format!("本机服务无法监听 {host}:{port}，请检查该端口是否已被占用"))?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let server_thread = std::thread::spawn(move || {
+        rt.block_on(burncloud_server::start_desktop_server_on_listener(
+            listener,
+            shutdown_rx,
+        ))
+    });
+    burncloud_client::launch_gui_with_tray_on_exit(move || {
+        finish_desktop_server(shutdown_tx, server_thread)
+    });
+    Ok(())
+}
+
+#[cfg(all(feature = "desktop", any(windows, target_os = "macos")))]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "桌面退出必须分别记录关闭信号、服务返回和线程异常"
+)]
+fn finish_desktop_server(
+    shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    server_thread: std::thread::JoinHandle<Result<()>>,
+) {
+    if shutdown_tx.send(()).is_err() {
+        tracing::warn!("客户端退出时，本机服务已提前结束");
+    }
+    match server_thread.join() {
+        Ok(Ok(())) => tracing::info!("本机服务及所属模型进程已关闭"),
+        Ok(Err(error)) => tracing::error!(%error, "本机服务关闭失败"),
+        Err(_) => tracing::error!("本机服务线程异常退出"),
+    }
 }
 
 #[tokio::main]
