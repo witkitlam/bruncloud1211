@@ -1,12 +1,13 @@
 //! 可控后端、异步边界与真实组件事件的确定性回归，不访问网络或等待计时。
 use super::super::{
     backend::{BackendFuture, Callback, ChatBackend, HttpBackend, LOCAL_DIGEST},
-    catalog::{CatalogSelection, CatalogVersion, VersionStatus},
+    catalog::{CatalogRestore, CatalogSelection, CatalogVersion, VersionStatus},
     model::{
         ChatModel, GenerationEvent, GenerationRequest, HistoryMessage, InferenceMetrics,
         InitializationRequest, MessageRole, ModelVariant, PreparedModel,
     },
     page::BackendHandle,
+    preference::SavedModelPreference,
     state::ReasoningEffort,
 };
 use super::*;
@@ -702,6 +703,7 @@ fn local_backend_rejects_external_invalid_requests_without_waiting() {
 struct ControlledBackend {
     calls: RefCell<Vec<String>>,
     requests: RefCell<Vec<GenerationRequest>>,
+    restore_catalog_calls: Cell<usize>,
     hold_generation: bool,
     generation_callback: Rc<RefCell<Option<Callback<GenerationEvent>>>>,
     generation_dropped: Rc<Cell<bool>>,
@@ -740,6 +742,14 @@ impl ChatBackend for ControlledBackend {
             }
             Ok(Vec::new())
         })
+    }
+    fn restore_catalog_model(
+        &self,
+        _preference: SavedModelPreference,
+    ) -> BackendFuture<CatalogRestore> {
+        self.restore_catalog_calls
+            .set(self.restore_catalog_calls.get().saturating_add(1));
+        Box::pin(async { Err(backend_error(ErrorKind::NotConnected, Operation::Status)) })
     }
     fn detect_hardware(
         &self,

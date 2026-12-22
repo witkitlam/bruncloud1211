@@ -813,26 +813,35 @@ impl CatalogServer {
                     if fail_status {
                         (503, json!({"message":"状态失败"}))
                     } else {
+                        let downloaded = status == "installed";
                         let downloadable = status == "downloadable";
-                        let variants = if downloadable {
+                        let variants = if downloadable || downloaded {
                             vec![
                                 json!({"id":"test-q4.gguf","quantization":"Q4_K_M","runtime":"llama.cpp",
                                 "artifact_source":"https://modelscope.cn/models/owner/Test-1/resolve/master/test-q4.gguf",
                                 "expected_sha256":format!("sha256:{}", "a".repeat(64)),"file_size_bytes":1024,
                                 "ram_bytes":2048,"vram_bytes":0,"disk_bytes":1024,
-                                "artifact_status":"not_downloaded","downloaded":false,"local_path":null,"actual_sha256":null}),
+                                "artifact_status":if downloaded {"downloaded"} else {"not_downloaded"},
+                                "downloaded":downloaded,
+                                "local_path":if downloaded {Some("/tmp/test-q4.gguf")} else {None},
+                                "actual_sha256":if downloaded {Some(format!("sha256:{}", "a".repeat(64)))} else {None},
+                                "deployment_task_id":null}),
                             ]
                         } else {
                             Vec::new()
                         };
                         (
                             200,
-                            json!({"status":status,"model":"owner/Test-1","revision":"master","source":"modelscope",
+                            json!({"status":if downloaded {"developing"} else {status},"model":"owner/Test-1","revision":"master","source":"modelscope",
                                 "resource_url":"https://modelscope.cn/models/owner/Test-1/files?Revision=master",
                                 "downloadable":downloadable,
-                                "unavailable_reason":if downloadable {None} else {Some(json!({"code":"no_gguf_artifact","message":"该模型正在开发引进中，敬请期待"}))},
-                                "identity_status":"verified","artifact_status":"not_downloaded","downloaded":false,
-                                "local_path":null,"actual_sha256":null,"variants":variants}),
+                                "unavailable_reason":if downloadable {None} else if downloaded {Some(json!({"code":"local_only","message":"仅显示本机版本"}))} else {Some(json!({"code":"no_gguf_artifact","message":"该模型正在开发引进中，敬请期待"}))},
+                                "identity_status":"verified",
+                                "artifact_status":if downloaded {"downloaded"} else {"not_downloaded"},
+                                "downloaded":downloaded,
+                                "local_path":if downloaded {Some("/tmp/test-q4.gguf")} else {None},
+                                "actual_sha256":if downloaded {Some(format!("sha256:{}", "a".repeat(64)))} else {None},
+                                "variants":variants}),
                         )
                     }
                 } else {
@@ -875,7 +884,21 @@ impl Ui {
             }
         })
         .await
-        .expect("目录界面及时更新");
+        .unwrap_or_else(|error| {
+            let labels = self
+                .probe
+                .attributes
+                .values()
+                .filter_map(|attributes| attributes.get("aria-label"))
+                .filter(|label| label.contains("已安装") || label.contains("选择并检查"))
+                .cloned()
+                .collect::<Vec<_>>();
+            panic!(
+                "目录界面及时更新：{error}; text={:?}; static={:?}; labels={labels:?}",
+                self.probe.text.chars().take(800).collect::<String>(),
+                self.probe.static_text.chars().take(800).collect::<String>()
+            )
+        });
     }
     async fn preview_catalog(&mut self) {
         self.click("chat-model-trigger");
@@ -890,7 +913,107 @@ impl Ui {
         })
         .await;
     }
+
+    async fn preview_installed_catalog_variant(&mut self) {
+        self.click("chat-model-trigger");
+        self.wait_for(|probe| probe.text.contains("测试型号")).await;
+        self.click("chat-model-option");
+        self.wait_for(|probe| {
+            probe.attributes.values().any(|attributes| {
+                attributes
+                    .get("aria-label")
+                    .is_some_and(|label| label == "使用已安装版本 · test-q4.gguf")
+            })
+        })
+        .await;
+    }
 }
+#[tokio::test]
+async fn installed_catalog_variant_click_starts_local_restore_without_download() {
+    let service = CatalogServer::start("installed", false, false).await;
+    let backend = Rc::new(ControlledBackend::default());
+    let mut state = ChatState::default();
+    state.finish_preference_load();
+    let dom = VirtualDom::new(super::super::super::ChatHome)
+        .with_root_context(BackendHandle(backend.clone()))
+        .with_root_context(service.client.clone())
+        .with_root_context(state);
+    let mut ui = Ui::mount(dom);
+
+    ui.preview_installed_catalog_variant().await;
+    ui.click_by("aria-label", "使用已安装版本 · test-q4.gguf");
+    ui.wait_for(|_| backend.restore_catalog_calls.get() == 1)
+        .await;
+
+    assert_eq!(backend.restore_catalog_calls.get(), 1);
+    assert!(backend
+        .calls
+        .borrow()
+        .iter()
+        .all(|call| !call.starts_with("initialize:")));
+}
+
+#[tokio::test]
+async fn installed_catalog_variant_is_disabled_with_reason_during_other_preparation() {
+    let service = CatalogServer::start("installed", false, false).await;
+    let backend = Rc::new(ControlledBackend::default());
+    let mut state = ChatState::default();
+    state.finish_preference_load();
+    let pending_variant = ModelVariant {
+        id: "pending-q4.gguf".into(),
+        quantization: "Q4_K_M".into(),
+        runtime: "llama.cpp".into(),
+        artifact_source:
+            "https://modelscope.cn/models/owner/Pending/resolve/master/pending-q4.gguf".into(),
+        expected_sha256: format!("sha256:{}", "b".repeat(64)),
+        ram_bytes: 1024,
+        vram_bytes: 0,
+        disk_bytes: 1024,
+        file_size_bytes: Some(1024),
+    };
+    let pending_selection = CatalogSelection {
+        name: "Pending model".into(),
+        preset: None,
+        version: CatalogVersion {
+            name: "Pending model".into(),
+            model: "owner/Pending".into(),
+            source: "modelscope".into(),
+            revision: "master".into(),
+            resource_url: "https://modelscope.cn/models/owner/Pending".into(),
+            variants: vec![pending_variant.clone()],
+            verified_variants: Vec::new(),
+        },
+    };
+    state
+        .accept_catalog(
+            pending_selection,
+            VersionStatus::Downloadable,
+            vec![pending_variant],
+        )
+        .expect("后台会话开始模型准备");
+    state.new_conversation();
+    assert!(!state.is_busy(), "当前新会话本身没有准备任务");
+    assert!(state.any_preparation_busy(), "另一条会话仍在准备模型");
+
+    let dom = VirtualDom::new(super::super::super::ChatHome)
+        .with_root_context(BackendHandle(backend.clone()))
+        .with_root_context(service.client.clone())
+        .with_root_context(state);
+    let mut ui = Ui::mount(dom);
+    ui.preview_installed_catalog_variant().await;
+
+    let installed_button = ui
+        .probe
+        .find("aria-label", "使用已安装版本 · test-q4.gguf", "click");
+    assert!(ui.probe.attributes[&installed_button.0].contains_key("disabled"));
+    assert!(ui
+        .probe
+        .static_text
+        .contains("当前有对话生成或模型准备任务正在进行"));
+    ui.click_by("aria-label", "使用已安装版本 · test-q4.gguf");
+    assert_eq!(backend.restore_catalog_calls.get(), 0);
+}
+
 #[tokio::test]
 async fn first_use_waits_for_model_choice_without_starting_deployment() {
     let service = CatalogServer::start("downloadable", false, false).await;

@@ -112,6 +112,7 @@ struct PickerState {
     loading: bool,
     status_loading: bool,
     feedback: Option<String>,
+    action_feedback: Option<String>,
     status_error: Option<String>,
     confirmed: bool,
     list_id: u64,
@@ -135,6 +136,7 @@ impl PickerState {
         self.downloaded = false;
         self.status_error = None;
         self.status_loading = false;
+        self.action_feedback = None;
         self.confirmed = false;
     }
 
@@ -283,7 +285,11 @@ pub(super) fn CatalogPicker(
     let downloadable = snapshot.downloadable;
     let downloaded = snapshot.downloaded;
     let preview_version = snapshot.preview_version.clone();
-    let busy = state.read().is_busy() || snapshot.confirmed;
+    let selection_blocked = {
+        let state = state.read();
+        state.is_busy() || state.any_preparation_busy()
+    };
+    let busy = selection_blocked || snapshot.confirmed;
     let confirm_ready = can_confirm_selection(&snapshot, busy);
     let installed = snapshot
         .preview
@@ -335,6 +341,12 @@ pub(super) fn CatalogPicker(
                 button { r#type: "button", class: "chat-inline-button", aria_label: "重试模型查询", disabled: snapshot.loading,
                     onclick: move |_| load_list(picker, retry_client.clone()), "重试" }
             }
+        }
+        if selection_blocked {
+            div { class: "chat-catalog-feedback", role: "status", "当前有对话生成或模型准备任务正在进行，完成后再切换模型。" }
+        }
+        if let Some(feedback) = snapshot.action_feedback.as_deref() {
+            div { class: "chat-catalog-feedback", role: "status", "{feedback}" }
         }
         div { id: "chat-model-results", class: "chat-model-options", role: "listbox", aria_label: "模型搜索结果", "onkeydown": OPTION_KEYS,
             for model in visible_models(&snapshot.models, &snapshot.query, snapshot.show_more) {
@@ -395,26 +407,27 @@ pub(super) fn CatalogPicker(
                                         button { class: "chat-row-text-button", r#type: "button", disabled: !confirm_ready,
                                             onclick: move |_| confirm_selection(picker, state, on_confirm), "重试下载" }
                                     }
+                                } else if !installed.is_empty() {
+                                    for saved in installed.iter().cloned() {
+                                        { let label = saved.variant_id.clone().unwrap_or_default(); rsx! {
+                                            button { class: "chat-row-text-button", r#type: "button", aria_label: "使用已安装版本 · {label}", disabled: !confirm_ready,
+                                                onclick: move |_| {
+                                                    if let Some(id) = state.with_mut(|value| value.begin_saved_restore(saved.clone())) {
+                                                        picker.write().action_feedback = None;
+                                                        super::page::restore_selection(state, id, saved.clone());
+                                                        on_confirm.call(None);
+                                                    } else {
+                                                        picker.write().action_feedback = Some("本机模型恢复没有启动。请刷新模型状态；如果其他会话仍在准备模型，请等待后重试。".into());
+                                                    }
+                                                }, "使用已安装版本 · {label}" }
+                                        } }
+                                    }
+                                    button { class: "chat-row-text-button", r#type: "button",
+                                        onclick: move |_| load_remote_status(picker, retry_client.clone(), retry.clone()), "其他版本" }
                                 } else if confirm_ready {
-                                    if !installed.is_empty() {
-                                        for saved in installed.iter().cloned() {
-                                            { let label = saved.variant_id.clone().unwrap_or_default(); rsx! {
-                                                button { class: "chat-row-text-button", r#type: "button", disabled: !confirm_ready,
-                                                    onclick: move |_| {
-                                                        if let Some(id) = state.with_mut(|value| value.begin_saved_restore(saved.clone())) {
-                                                            super::page::restore_selection(state, id, saved.clone());
-                                                            on_confirm.call(None);
-                                                        }
-                                                    }, "使用已安装版本 · {label}" }
-                                            } }
-                                        }
-                                        button { class: "chat-row-text-button", r#type: "button",
-                                            onclick: move |_| load_remote_status(picker, retry_client.clone(), retry.clone()), "其他版本" }
-                                    } else {
                                         span { class: "chat-row-status available", role: "status", if downloaded { "已下载" } else { "可下载" } }
                                         button { class: "chat-row-text-button", r#type: "button", aria_label: "选择并检查硬件兼容性", disabled: !confirm_ready,
                                             onclick: move |_| confirm_selection(picker, state, on_confirm), "选择" }
-                                    }
                                 } else if let Some(reason) = unavailable_reason.as_ref() {
                                     span { class: "chat-row-status failed", role: "status", title: "{reason.code}", "{reason.message}" }
                                 } else if status == Some(VersionStatus::Preparing) {

@@ -561,7 +561,7 @@ impl ChatState {
         self.is_generating() || self.is_preparation_busy()
     }
 
-    fn any_preparation_busy(&self) -> bool {
+    pub(super) fn any_preparation_busy(&self) -> bool {
         self.conversations
             .iter()
             .flat_map(|conversation| &conversation.messages)
